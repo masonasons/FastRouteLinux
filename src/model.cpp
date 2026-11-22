@@ -1682,6 +1682,10 @@ void SessionStore::Load()
                 if (vd.channels < 1 || vd.channels > 8) vd.channels = 2;
                 if (!vd.nodeName.empty()) settings.virtualDevices.push_back(vd);
             }
+        settings.latency = set->AsInt(L"latency", LAT_NORMAL);
+        if (settings.latency < 0 || settings.latency >= kLatencyModeCount)
+            settings.latency = LAT_NORMAL;
+        SetLatencyMode(settings.latency);
         settings.updateCheck = set->AsInt(L"updateCheck", UC_NEVER);
         settings.updateSilent = set->AsBool(L"updateSilent", false);
         settings.confirmExit = set->AsBool(L"confirmExit", true);
@@ -1789,6 +1793,7 @@ bool SessionStore::Save(std::wstring* err) const
     set.Set(L"hotkeyVk", Json::Num(settings.showHide.vk));
 
     set.Set(L"recFolder", Json::Str(settings.recFolder));
+    set.Set(L"latency", Json::Num(settings.latency));
     set.Set(L"updateCheck", Json::Num(settings.updateCheck));
     set.Set(L"updateSilent", Json::Bool(settings.updateSilent));
     set.Set(L"confirmExit", Json::Bool(settings.confirmExit));

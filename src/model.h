@@ -897,6 +897,10 @@ struct AppSettings
     // a group added in a later version arrives open rather than hidden.
     std::vector<std::wstring> libraryCollapsed;
 
+    // How short a cycle FastRoute asks PipeWire for: LatencyMode in audio.h.
+    // Stored as the number, so the order is fixed once written.
+    int latency = 2;   // LAT_NORMAL
+
     // Virtual devices: see VirtualDevice.
     std::vector<VirtualDevice> virtualDevices;
 };

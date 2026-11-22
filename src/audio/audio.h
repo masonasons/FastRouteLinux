@@ -29,10 +29,39 @@ static const int kMaxRenderBlock = 4096;
 // device's own. The prime is the cushion we start with; the backlog ceiling is
 // the hard limit, past which the oldest audio is dropped rather than letting
 // latency creep upwards.
+//
+// On PipeWire the figures are counted in graph cycles rather than in
+// milliseconds. Every stream FastRoute opens asks for the same cycle (the
+// latency setting, see SetLatencyMode), so a capture delivers one cycle a
+// cycle and the mixer takes one; what the ring has to absorb is the order of
+// those two within a cycle, plus the jitter between two clocks when the input
+// and the output are different devices. Two cycles covers both. At the
+// Normal setting a cycle is 512 frames at 48 kHz, which makes this the same
+// 20 ms the Windows build used; the lower settings shrink it in step.
+enum LatencyMode
+{
+    LAT_LOWEST = 0,   // 128 frames at 48 kHz, about 2.7 ms a cycle
+    LAT_LOW    = 1,   // 256, about 5.3 ms
+    LAT_NORMAL = 2,   // 512, about 10.7 ms
+    LAT_SAFE   = 3,   // 1024, about 21 ms
+};
+static const int kLatencyModeCount = 4;
+// Applies to streams opened from now on: sessions started afterwards, and
+// blocks added to a running one. Restart a session to move all of it.
+void SetLatencyMode(int mode);
+int  GetLatencyMode();
+const wchar_t* LatencyModeName(int mode);
+// The cycle FastRoute asks PipeWire for at `rate`, in frames.
+int  CycleFramesFor(int rate);
+
 inline int RingFramesFor(int rate)   { return rate / 5;  }  // 200 ms capacity
-inline int MaxBacklogFor(int rate)   { return rate / 20; }  // 50 ms hard ceiling
-inline int TargetBacklogFor(int rate){ return rate / 50;  }  // 20 ms working point
-inline int PrimeFramesFor(int rate)  { return rate / 50;  }  // 20 ms cushion
+inline int MaxBacklogFor(int rate)
+{
+    const int five = CycleFramesFor(rate) * 5;
+    return five > rate / 20 ? five : rate / 20;                // 50 ms, or five cycles
+}
+inline int TargetBacklogFor(int rate){ return CycleFramesFor(rate) * 2; }  // working point
+inline int PrimeFramesFor(int rate)  { return CycleFramesFor(rate) * 2; }  // cushion
 
 // ---------------------------------------------------------------------------
 // Endpoint / process enumeration

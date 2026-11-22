@@ -1,7 +1,9 @@
 #include "ui/common.h"
+#include "ui/widgets.h"
 #include "plugins/plugins.h"
 #include "version.h"
 
+#include <wx/choice.h>
 #include <wx/clipbrd.h>
 #include <wx/spinctrl.h>
 #include <wx/statline.h>
@@ -358,6 +360,26 @@ public:
         recRow->Add(browse, 0);
         top->Add(recRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 10);
 
+        // How short a cycle FastRoute asks PipeWire for. Lower is less delay
+        // between a microphone and an output, at the cost of the machine
+        // having to keep up with more, smaller cycles - and the whole graph
+        // runs at the shortest cycle anyone asks for, so this is felt by
+        // every program playing to the same device, the screen reader
+        // included. Takes effect for sessions started afterwards.
+        auto* latLabel = new wxStaticText(this, wxID_ANY, "&Latency:");
+        top->Add(latLabel, 0, wxLEFT | wxRIGHT | wxTOP, 10);
+        m_latency = new wxChoice(this, wxID_ANY);
+        for (int i = 0; i < kLatencyModeCount; ++i) m_latency->Append(W(LatencyModeName(i)));
+        m_latency->SetSelection(g_store.settings.latency);
+        LinkLabel(latLabel, m_latency);
+        top->Add(m_latency, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 10);
+        auto* latNote = new wxStaticText(this, wxID_ANY,
+            "Applies to sessions started after this. Every program on the same "
+            "device runs at the shortest cycle any of them asks for, so if speech "
+            "or other sound starts to crackle, go up a step.");
+        latNote->Wrap(kNoteWidth);
+        top->Add(latNote, 0, wxLEFT | wxRIGHT | wxTOP, 10);
+
         m_confirmExit = new wxCheckBox(this, wxID_ANY,
                                        "Ask &before exiting while sessions are running");
         m_startHidden = new wxCheckBox(this, wxID_ANY,
@@ -566,6 +588,11 @@ private:
         AppSettings previous = g_store.settings;
         g_store.settings.confirmExit = m_confirmExit->GetValue();
         g_store.settings.startHidden = m_startHidden->GetValue();
+        if (m_latency->GetSelection() >= 0)
+        {
+            g_store.settings.latency = m_latency->GetSelection();
+            SetLatencyMode(g_store.settings.latency);
+        }
         g_store.settings.showHide = want;
         g_store.settings.pluginPaths = Paths();
         g_store.settings.recFolder = rec;
@@ -594,6 +621,7 @@ private:
     wxButton* m_scan = nullptr;
     wxStaticText* m_found = nullptr;
     wxTextCtrl* m_rec = nullptr;
+    wxChoice*   m_latency = nullptr;
     wxCheckBox* m_confirmExit = nullptr;
     wxCheckBox* m_startHidden = nullptr;
 };

@@ -4,7 +4,7 @@
 //       Output devices, input devices and application streams, as FastRoute
 //       sees them, then what an application block would offer.
 //
-//   frplay [--doc FILE] --run NAME [--seconds N]
+//   frplay [--doc FILE] --run NAME [--seconds N] [--latency 0-3]
 //       Runs the session called NAME from ~/.config/FastRoute/sessions.json
 //       (or from FILE, which may be the whole document or one exported
 //       session), printing its status once a second. Ctrl+C stops it. The
@@ -57,7 +57,7 @@ static int Usage()
 {
     fprintf(stderr,
         "usage: frplay --list\n"
-        "       frplay [--doc FILE] --run NAME [--seconds N]\n"
+        "       frplay [--doc FILE] --run NAME [--seconds N] [--latency 0-3]\n"
         "       frplay --make-session FILE --name NAME (--in X|--out X|--fx X)...\n"
         "       frplay --vdev NAME:KIND[:CH][:keep|temp]... --vdev-sync [--hold N]\n"
         "       frplay --vdev-clear | --vdev-doc [--hold N] | --vdev-conf SPEC...\n"
@@ -143,11 +143,14 @@ static bool LoadSession(const std::wstring& doc, const std::wstring& name, Sessi
     return false;
 }
 
+static int g_latency = -1;   // --latency, over whatever the document says
+
 static int Run(const std::wstring& doc, const std::wstring& name, int seconds)
 {
     Session s;
     std::wstring err;
     if (!LoadSession(doc, name, &s, &err)) { fprintf(stderr, "%s\n", U(err).c_str()); return 1; }
+    if (g_latency >= 0) SetLatencyMode(g_latency);
 
     ForegroundWatchStart();
     Engine e;
@@ -316,6 +319,7 @@ int main(int argc, char** argv)
         else if (a == "--doc") doc = FromUtf8(next());
         else if (a == "--run") runName = FromUtf8(next());
         else if (a == "--seconds") seconds = atoi(next().c_str());
+        else if (a == "--latency") g_latency = atoi(next().c_str());
         else if (a == "--make-session") makeFile = next();
         else if (a == "--name") sessName = FromUtf8(next());
         else if (a == "--in" || a == "--out" || a == "--fx")

@@ -1,4 +1,5 @@
 #include "pw.h"
+#include "audio.h"
 #include "util.h"
 
 #include <pipewire/extensions/metadata.h>
@@ -712,9 +713,15 @@ const spa_pod* BuildFormat(spa_pod_builder* b, int rate, int channels)
     return spa_format_audio_raw_build(b, SPA_PARAM_EnumFormat, &info);
 }
 
+static std::atomic<int> g_latencyMode{ LAT_NORMAL };
+
 int QuantumFor(int rate)
 {
-    const int want = rate > 0 ? (int)((long long)rate * 512 / 48000) : 512;
+    static const int kCycle48k[kLatencyModeCount] = { 128, 256, 512, 1024 };
+    int mode = g_latencyMode.load();
+    if (mode < 0 || mode >= kLatencyModeCount) mode = LAT_NORMAL;
+    const int base = kCycle48k[mode];
+    const int want = rate > 0 ? (int)((long long)rate * base / 48000) : base;
     int q = 64;
     while (q * 2 <= want) q *= 2;
     return q;
@@ -878,3 +885,27 @@ std::string SanitizeNodeName(const std::string& s)
 }
 
 }   // namespace frpw
+
+// ---------------------------------------------------------------------------
+// The latency setting (audio.h)
+// ---------------------------------------------------------------------------
+void SetLatencyMode(int mode)
+{
+    if (mode < 0 || mode >= kLatencyModeCount) mode = LAT_NORMAL;
+    frpw::g_latencyMode.store(mode);
+}
+
+int GetLatencyMode() { return frpw::g_latencyMode.load(); }
+
+int CycleFramesFor(int rate) { return frpw::QuantumFor(rate); }
+
+const wchar_t* LatencyModeName(int mode)
+{
+    switch (mode)
+    {
+    case LAT_LOWEST: return L"Lowest (about 3 ms a cycle; may crackle on a busy machine)";
+    case LAT_LOW:    return L"Low (about 5 ms a cycle)";
+    case LAT_SAFE:   return L"Safe (about 21 ms a cycle; for Bluetooth or a struggling machine)";
+    default:         return L"Normal (about 11 ms a cycle)";
+    }
+}
