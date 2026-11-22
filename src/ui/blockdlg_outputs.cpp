@@ -78,10 +78,13 @@ void FileFields::Build(Form& f, const Block& b, const wxString& folderLabel,
     FillBitrate(b.bitrateKbps);
 
     browse->Bind(wxEVT_BUTTON, [this, dlg, browseTitle](wxCommandEvent&) {
+            // Deferred: see the note on CallAfter in common.h.
+            wxTheApp->CallAfter([=] {
         std::wstring path = WS(folder->GetValue());
         if (PickFolder(dlg, path, browseTitle)) folder->SetValue(WX(path));
         folder->SetFocus();
     });
+        });
     format->Bind(wxEVT_CHOICE, [this](wxCommandEvent& e) {
         e.Skip();
         RefillRateAndDepth();
@@ -403,11 +406,14 @@ public:
         SyncNote();
 
         actions->Bind(wxEVT_BUTTON, [this, actions](wxCommandEvent&) {
+            // Deferred: see the note on CallAfter in common.h.
+            wxTheApp->CallAfter([=] {
             // The keys are not a parameter of the running block, so they are
             // written straight into it rather than waiting for OK; the
             // session window saves them along with everything else.
             if (EditBlockActions(this, m_b)) SyncNote();
             actions->SetFocus();
+        });
         });
     }
 

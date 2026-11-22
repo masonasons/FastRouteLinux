@@ -1,15 +1,19 @@
 #include "app.h"
+#include <ctime>
 #include <vector>
 
 // ---------------------------------------------------------------------------
 // The scheduler
 //
-// Everything here works in whole minutes since 1601, which is what a
+// Everything here works in whole minutes since 1601, which is what a Windows
 // SYSTEMTIME converts to and what makes "is this due yet" a comparison rather
-// than a case analysis of dates rolling over. It is checked a few times a
-// minute rather than on a precise alarm: a router starting a second late is
-// nobody's problem, and a timer that has to survive sleep, clock changes and
-// the machine being off is a great deal of machinery for that second.
+// than a case analysis of dates rolling over. The Linux build counts from the
+// same day, on the local calendar exactly as the Windows build did, so a
+// document's lastFired values mean the same minute on either. It is checked
+// a few times a minute rather than on a precise alarm: a router starting a
+// second late is nobody's problem, and a timer that has to survive sleep,
+// clock changes and the machine being off is a great deal of machinery for
+// that second.
 //
 // An occurrence that has been and gone is not started late. If FastRoute was
 // not running at nine in the morning, starting the nine o'clock session when
@@ -29,57 +33,77 @@ struct PendingStop
 };
 static std::vector<PendingStop> g_pending;
 
-static long long MinutesOf(const SYSTEMTIME& st)
+// Days from 1970-01-01 to a date on the proleptic Gregorian calendar, which is
+// the one SYSTEMTIME used. Howard Hinnant's days_from_civil.
+static long long DaysFromCivil(long long y, int m, int d)
 {
-    FILETIME ft{};
-    if (!SystemTimeToFileTime(&st, &ft)) return 0;
-    ULARGE_INTEGER u;
-    u.LowPart = ft.dwLowDateTime;
-    u.HighPart = ft.dwHighDateTime;
-    return (long long)(u.QuadPart / 600000000ull);   // 100 ns ticks to minutes
+    y -= m <= 2;
+    const long long era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (long long)doe - 719468;
+}
+
+static int DaysInMonth(int y, int m)
+{
+    static const int days[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
+    return days[m - 1];
+}
+
+// Minutes since the start of 1601-01-01 for a local date and time, or 0 for a
+// date that does not exist - the same answer SystemTimeToFileTime's failure
+// gave, so the callers' checks stand unchanged.
+static long long MinutesAt(int year, int month, int day, int hour, int minute)
+{
+    if (year < 1601 || month < 1 || month > 12 || day < 1 ||
+        day > DaysInMonth(year, month) || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59)
+        return 0;
+    static const long long epoch1601 = DaysFromCivil(1601, 1, 1);
+    const long long days = DaysFromCivil(year, month, day) - epoch1601;
+    return days * 24 * 60 + hour * 60 + minute;
+}
+
+static long long MinutesOf(const struct tm& t)
+{
+    return MinutesAt(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
+}
+
+static struct tm LocalNow()
+{
+    const time_t now = time(nullptr);
+    struct tm t{};
+    localtime_r(&now, &t);
+    return t;
 }
 
 long long ScheduleNowMinutes()
 {
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
-    return MinutesOf(now);
+    return MinutesOf(LocalNow());
 }
 
 // The minute a time of day falls on, on the same day as `like`.
-static long long MinuteOnDayOf(const SYSTEMTIME& like, int hour, int minute)
+static long long MinuteOnDayOf(const struct tm& like, int hour, int minute)
 {
-    SYSTEMTIME t = like;
-    t.wHour = (WORD)hour;
-    t.wMinute = (WORD)minute;
-    t.wSecond = 0;
-    t.wMilliseconds = 0;
-    return MinutesOf(t);
+    return MinutesAt(like.tm_year + 1900, like.tm_mon + 1, like.tm_mday, hour, minute);
 }
 
-long long ScheduleDueAt(const ScheduleEvent& e, const SYSTEMTIME& now)
+long long ScheduleDueAt(const ScheduleEvent& e, const struct tm& now)
 {
     if (e.repeat == SR_ONCE)
     {
-        if (e.year < 1601 || e.month < 1 || e.month > 12 || e.day < 1) return 0;
-        SYSTEMTIME t{};
-        t.wYear = (WORD)e.year;
-        t.wMonth = (WORD)e.month;
-        t.wDay = (WORD)e.day;
-        t.wHour = (WORD)e.hour;
-        t.wMinute = (WORD)e.minute;
-        // The day of week is filled in by the conversion; it must be right or
-        // SystemTimeToFileTime refuses, so it is left at zero deliberately and
-        // the date is validated by the conversion failing.
-        return MinutesOf(t);
+        // A date that does not exist comes back as 0, which is "never".
+        return MinutesAt(e.year, e.month, e.day, e.hour, e.minute);
     }
 
-    if (e.repeat == SR_WEEKDAYS && !(e.weekdays & (1 << now.wDayOfWeek))) return 0;
+    if (e.repeat == SR_WEEKDAYS && !(e.weekdays & (1 << now.tm_wday))) return 0;
     return MinuteOnDayOf(now, e.hour, e.minute);
 }
 
 // When the session this event started should be stopped, or 0 for never.
-static long long StopAt(const ScheduleEvent& e, const SYSTEMTIME& now, long long started)
+static long long StopAt(const ScheduleEvent& e, const struct tm& now, long long started)
 {
     if (e.stopMode == SS_AFTER)
         return started + (e.afterMinutes > 0 ? e.afterMinutes : 1);
@@ -97,10 +121,9 @@ static long long StopAt(const ScheduleEvent& e, const SYSTEMTIME& now, long long
 
 // ---------------------------------------------------------------------------
 
-void SchedulerTick(HWND owner)
+void SchedulerTick(wxWindow* owner)
 {
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
+    const struct tm now = LocalNow();
     const long long minute = MinutesOf(now);
     if (minute == 0) return;
 
@@ -197,8 +220,7 @@ std::wstring ScheduleNextText(const ScheduleEvent& e)
 {
     if (!e.enabled) return L"Disabled";
 
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
+    const struct tm now = LocalNow();
     const long long minute = MinutesOf(now);
     const long long due = ScheduleDueAt(e, now);
 

@@ -245,7 +245,10 @@ public:
         m_list->Bind(wxEVT_LISTBOX, [this](wxCommandEvent&) { SyncValueControls(); });
         m_slider->Bind(wxEVT_SLIDER, [this](wxCommandEvent& e) { e.Skip(); ApplyFromControls(); });
         m_choice->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { ApplyFromControls(); });
-        m_editorBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { OpenEditor(); });
+        m_editorBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            // Deferred: see the note on CallAfter in common.h.
+            wxTheApp->CallAfter([=] { OpenEditor(); });
+        });
         m_reset->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             for (const PlugParam& p : m_params) m_plugin->SetParam(p.id, p.defaultValue);
             FillList();

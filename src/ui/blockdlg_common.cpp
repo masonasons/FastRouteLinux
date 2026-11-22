@@ -43,8 +43,19 @@ BlockDialog::BlockDialog(wxWindow* parent, const wxString& title, Block& b)
       m_body(new wxBoxSizer(wxVERTICAL)),
       m_form(this, m_body)
 {
-    Bind(wxEVT_BUTTON, &BlockDialog::OnCommit, this, wxID_OK);
-    Bind(wxEVT_BUTTON, &BlockDialog::OnCommit, this, wxID_APPLY);
+    // Deferred, because committing can put up a message box: see the note on
+    // CallAfter in common.h.
+    auto commit = [this](wxCommandEvent& e)
+    {
+        const int id = e.GetId();
+        CallAfter([this, id]
+        {
+            wxCommandEvent ev(wxEVT_BUTTON, id);
+            OnCommit(ev);
+        });
+    };
+    Bind(wxEVT_BUTTON, commit, wxID_OK);
+    Bind(wxEVT_BUTTON, commit, wxID_APPLY);
 }
 
 wxCheckBox* BlockDialog::AddEnabled()
@@ -201,7 +212,10 @@ public:
         SyncNote();
         FinishLayout(this, body);
 
-        set->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { SetKey(); });
+        set->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            // Deferred: see the note on CallAfter in common.h.
+            wxTheApp->CallAfter([=] { SetKey(); });
+        });
         clear->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { ClearKey(); });
         m_list->Bind(wxEVT_LISTBOX, [this](wxCommandEvent&) { SyncNote(); });
         m_list->Bind(wxEVT_LISTBOX_DCLICK, [this](wxCommandEvent&) { SetKey(); });

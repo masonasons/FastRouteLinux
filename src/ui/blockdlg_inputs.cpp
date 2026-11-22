@@ -55,7 +55,10 @@ public:
         for (wxRadioButton* r : { m_named, m_front, m_follow })
             r->Bind(wxEVT_RADIOBUTTON, [this](wxCommandEvent&) { ModeState(); CountNote(); });
         m_list->Bind(wxEVT_CHECKLISTBOX, [this](wxCommandEvent&) { CountNote(); });
-        m_add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { OnAdd(); });
+        m_add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            // Deferred: see the note on CallAfter in common.h.
+            wxTheApp->CallAfter([=] { OnAdd(); });
+        });
         m_refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             // The ticks are what is kept, not the highlighted row: refreshing
             // must not quietly drop a choice because its program stopped.
@@ -384,6 +387,8 @@ public:
             m_list->SetFocus();
         });
         add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            // Deferred: see the note on CallAfter in common.h.
+            wxTheApp->CallAfter([=] {
             std::wstring name;
             if (!PromptForName(this, L"Exclude Application",
                                L"Program &file name, such as firefox:", name))
@@ -392,6 +397,7 @@ public:
             if (!HasName(keep, name)) keep.push_back(name);
             Fill(keep);
             m_list->SetFocus();
+        });
         });
     }
 

@@ -355,10 +355,13 @@ public:
         for (SpeakingSlider* s : { m_packet, m_kbps, m_ttl })
             s->Bind(wxEVT_SLIDER, [this](wxCommandEvent& e) { e.Skip(); Sync(); });
         m_opusMore->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            // Deferred: see the note on CallAfter in common.h.
+            wxTheApp->CallAfter([=] {
             NetOpusDialog dlg(this, m_b);
             dlg.ShowModal();
             Sync();
             m_opusMore->SetFocus();
+        });
         });
     }
 
