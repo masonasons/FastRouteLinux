@@ -188,16 +188,17 @@ private:
 // at, for the case where the first sign of trouble is otherwise a ruined
 // recording found afterwards.
 //
-// The beep goes to the default output device through Beep(), deliberately not
+// The beep goes to the default output device through PlayBeep(), deliberately not
 // into the session's own bus. Nobody downstream hears it: not the recording,
 // not the stream, not the other end of a call. The one exception is a session
 // capturing system audio or capturing this process, which would pick the beep
 // up like any other sound on the machine - so a monitor in a session like that
 // is worth thinking about twice.
 //
-// Beep() blocks for its whole duration, which on the audio thread would be an
-// underrun every time it fired. So the audio thread only ever sets a flag, and
-// a thread of this effect's own does the beeping. That thread polls rather
+// PlayBeep() returns at once, but it still opens a stream on the audio system,
+// which on the audio thread would be an underrun waiting to happen. So the
+// audio thread only ever sets a flag, and a thread of this effect's own does
+// the beeping. That thread polls rather
 // than being signalled, because signalling it would mean a system call from
 // the render callback to save a few milliseconds nobody is waiting on.
 // ---------------------------------------------------------------------------
@@ -275,7 +276,7 @@ private:
                                    now - last).count();
             if (since < m_intervalMs.load()) continue;
             last = now;
-            Beep(kBeepHz, kBeepMs);
+            PlayBeep(kBeepHz, kBeepMs);
         }
     }
 

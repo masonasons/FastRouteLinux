@@ -12,9 +12,9 @@
 #include "model.h"
 
 // The pipeline always mixes in stereo float32. The sample rate is not fixed:
-// it is taken from the master output endpoint's own mix format, so that
-// endpoint needs no conversion at all and can run on the low latency path.
-// Everything else is opened with AUTOCONVERTPCM and converted into this rate.
+// it is taken from the master output device's own format, so that device
+// needs no conversion at all. Every other stream asks PipeWire for this rate
+// and PipeWire's own converter does the rest.
 static const int kChannels     = 2;
 static const int kDefaultRate  = 48000;
 
@@ -47,8 +47,8 @@ struct AudioEndpoint
 struct AudioProcess
 {
     unsigned long pid = 0;
-    std::wstring  exeName;      // "chrome.exe"
-    std::wstring  displayName;  // session display name, if any
+    std::wstring  exeName;      // "firefox", or "Game.exe" under Wine
+    std::wstring  displayName;  // application.name / media.name, if any
 };
 
 std::vector<AudioEndpoint> EnumEndpoints(bool render);
@@ -192,20 +192,23 @@ unsigned long FindProcessIdByName(const std::wstring& exeName);
 bool WouldCaptureSelf(unsigned long pid);
 
 // ---------------------------------------------------------------------------
-// What this copy of Windows can actually do
+// What this system can actually do
 //
-// FastRoute is built against the current SDK but has to run on older releases,
-// so anything newer than Windows 7 is resolved at run time and the features
-// that depend on it are hidden rather than offered and then failing.
+// On Windows this resolved features newer than Windows 7 at run time. On
+// PipeWire per-application capture is always there; what is left is ASIO,
+// which is Windows only, so its two blocks are not offered here (a document
+// from Windows that has them still loads, and starting one says why not).
 // ---------------------------------------------------------------------------
 
-// Per-application capture needs ActivateAudioInterfaceAsync (Windows 8) with
-// process loopback activation parameters (Windows 10 2004, build 19041).
+// Always true on PipeWire. Kept because the UI asks.
 bool ProcessLoopbackAvailable();
-// False for a block whose underlying API this Windows does not have. Such a
-// block is left out of the library tree entirely.
+// False for a block this system cannot run - the ASIO blocks. Such a block is
+// left out of the library tree entirely.
 bool BlockTypeAvailable(const std::wstring& typeId);
-// "Windows 10 (build 19041)", for messages that have to explain a shortfall.
+// "Fedora Linux 45 (MATE), PipeWire 1.6.11", for messages that have to
+// explain a shortfall.
+std::wstring SystemVersionText();
+// The same; the name the Windows messages were written with.
 std::wstring WindowsVersionText();
 std::wstring  EndpointNameById(const std::wstring& id, bool render);
 
@@ -362,7 +365,20 @@ std::unique_ptr<CaptureSource> MakeMultiAppCapture(const std::vector<std::wstrin
 // `follow` it keeps up as the foreground changes; without it, it resolves once
 // when it starts and again whenever the block is switched back on.
 std::unique_ptr<CaptureSource> MakeForegroundCapture(bool follow, int rate);
-// An internet audio stream, decoded by Media Foundation.
+// A Virtual Speaker block: an output device called `description`, node.name
+// `nodeName`, that other programs can play into while the session runs. What
+// they play is this capture.
+std::unique_ptr<CaptureSource> MakeVirtualSpeaker(const std::wstring& nodeName,
+                                                  const std::wstring& description,
+                                                  int rate);
+// The node.name a Virtual Speaker or Virtual Microphone block's device gets:
+// "fastroute." and its name made safe, so renaming the block renames the node.
+std::wstring VirtualBlockNodeName(const Block& b, const std::wstring& sessionName);
+// What other programs call it: the block's device name, else its label, else
+// the session's name.
+std::wstring VirtualBlockDescription(const Block& b, const std::wstring& sessionName);
+// An internet audio stream, fetched by curl and decoded by libvorbis/libopus
+// (Ogg) or FFmpeg (everything else).
 std::unique_ptr<CaptureSource> MakeStreamCapture(const std::wstring& url, int bufferMs,
                                                  bool reconnect, int retrySeconds,
                                                  int rate);
@@ -392,8 +408,9 @@ public:
 
 std::unique_ptr<NetSink> MakeNetSink();
 
-// Whether Media Foundation is on this machine at all. It is delay loaded, so
-// nothing may touch it until this says so.
+// Kept for the code that still asks: on Windows, whether Media Foundation is
+// on the machine at all. Here FFmpeg is linked like any other library, so it
+// is always true; RecFormatAvailable is the question worth asking.
 bool MediaFoundationAvailable();
 
 // ---------------------------------------------------------------------------
@@ -415,7 +432,10 @@ bool MediaFoundationAvailable();
 // session without one keeps the latency it has always had.
 //
 // Kept apart from the WASAPI loop because the arithmetic is the part that was
-// wrong, and arithmetic can be checked without a sound card.
+// wrong, and arithmetic can be checked without a sound card. On PipeWire the
+// graph asks for one quantum at a time and holds the depth itself, so nothing
+// in the Linux renderers uses this; it is kept, with its tests, for the
+// Windows build's sake and in case a backend that pushes ever comes back.
 // ---------------------------------------------------------------------------
 class FillPolicy
 {
@@ -540,10 +560,10 @@ private:
 // ---------------------------------------------------------------------------
 // Renderer
 //
-// A renderer given a SourceFn pulls audio directly from it on its own WASAPI
-// event - that renderer is the master clock for the whole session, and nothing
-// is buffered between the mix and the endpoint. Any further renderer runs in
-// ring mode and is fed by the master.
+// A renderer given a SourceFn pulls audio directly from it in its own PipeWire
+// process callback - that renderer is the master clock for the whole session,
+// and nothing is buffered between the mix and the device. Any further renderer
+// runs in ring mode and is fed by the master.
 // ---------------------------------------------------------------------------
 // What every output has in common, so that the engine can own the clock
 // without caring which of them owns it. A WASAPI endpoint and an ASIO driver
@@ -567,6 +587,9 @@ public:
     // which two channels of a sixteen channel interface, for instance. Called
     // before Start. A device renderer has nothing of the sort.
     virtual void Configure(const Block& b) { (void)b; }
+    // Whether this output can be the session's clock. A virtual microphone
+    // cannot: it is only run while some program is recording from it.
+    virtual bool CanClock() const { return true; }
 };
 
 class DeviceRenderer : public Renderer
@@ -580,8 +603,11 @@ public:
     unsigned BufferFrames() const override { return m_bufferFrames.load(); }
     unsigned PeriodFrames() const override { return m_periodFrames.load(); }
 
+    // The PipeWire side: a playback stream, its listener and what it has
+    // measured. Lives in render.cpp.
+    struct Sync;
+
 private:
-    void ThreadMain();
     std::atomic<unsigned> m_bufferFrames{ 0 };
     std::atomic<unsigned> m_periodFrames{ 0 };
     int m_rate = kDefaultRate;
@@ -589,13 +615,15 @@ private:
                  (size_t)MaxBacklogFor(kDefaultRate),
                  (size_t)TargetBacklogFor(kDefaultRate) };
     SourceFn m_source;
-    std::thread m_thread;
-    std::atomic<bool> m_stop{ false };
     std::wstring m_endpointId;
-    struct Sync; std::shared_ptr<Sync> m_sync;  // backend start handshake
-    bool   m_initOk = false;
-    std::wstring m_initErr;
+    std::shared_ptr<Sync> m_sync;
 };
+
+// A Virtual Microphone block: an input device other programs can record
+// from, which exists while the session runs. It is fed in ring mode like any
+// secondary output and is never the clock. Start's `target` is ignored.
+std::unique_ptr<Renderer> MakeVirtualMic(const std::wstring& nodeName,
+                                         const std::wstring& description);
 
 // ---------------------------------------------------------------------------
 // Effects
@@ -703,10 +731,10 @@ public:
 };
 
 // The rates a format can be written at here, ascending. Empty means any rate,
-// which is the case for the two formats FastRoute writes itself and can size
-// freely. For the three Windows encodes this is what its encoder actually
-// offers, asked once and remembered - and it is not the same list for each:
-// FLAC starts at 44100 and MP3 stops at 48000.
+// which is the case for WAV and FLAC. For MP3 and AAC this is what the system
+// FFmpeg's encoder actually offers, asked once and remembered - and it is not
+// the same list for each: MP3 stops at 48000, AAC goes to 96000. Opus is
+// 48000 only; Ogg Vorbis is what libvorbis will set up for.
 const std::vector<int>& RecFormatRates(RecFormat fmt);
 // The bit depths worth offering. Empty for a lossy format, which has none:
 // what it spends per second is the bitrate, not a sample width.
@@ -715,9 +743,9 @@ const std::vector<int>& RecFormatDepths(RecFormat fmt);
 // the format has no bitrate at all.
 //
 // The rate is a parameter because for Ogg Vorbis the two are not independent:
-// libvorbis refuses 192 kbps at 22050 Hz outright. MP3 and AAC never refuse -
-// they take the nearest their encoder advertises - so for those this is the
-// whole list whatever the rate.
+// libvorbis refuses 192 kbps at 22050 Hz outright. MP3 and AAC mostly take the
+// nearest their encoder can do rather than refusing, but the encoder is asked
+// for each pair all the same, so the list is what it will really open at.
 std::vector<int> RecFormatBitrates(RecFormat fmt, int rateHz);
 // Whether libvorbis will set up for this pair at all. Lives with the Vorbis
 // encoder, in oggout.cpp, and is asked by the two lists above.
@@ -736,9 +764,10 @@ RecordFormat RecFileFormatFor(RecFormat fmt, int rateHz, int bits, int kbps,
 std::unique_ptr<Recorder> MakeRecorder(RecFormat fmt);
 std::unique_ptr<Recorder> MakeVorbisRecorder();
 std::unique_ptr<Recorder> MakeOpusRecorder();
-// True when Windows can actually encode this format here. Windows 10 ships a
-// FLAC encoder MFT and an MP3 one; older releases ship neither, so the format
-// is dropped from the recorder block rather than failing when you press run.
+// True when this machine can actually encode this format. WAV, FLAC, Ogg
+// Vorbis and Opus always can; MP3 and AAC need an encoder in the system's
+// FFmpeg, which a distribution may have left out, so the format is dropped
+// from the recorder block rather than failing when you press run.
 bool RecFormatAvailable(RecFormat fmt);
 // Expands {session}, {block}, {index}, {date}, {time}, {datetime} and {n} and
 // appends the extension for `fmt`, avoiding a name that already exists.
@@ -989,10 +1018,9 @@ private:
 
     std::vector<std::unique_ptr<Node>> m_nodes;
     size_t m_master = (size_t)-1;        // index of the clock-owning output
-    // A session that only records has no output block to clock it, so one is
-    // opened on the default device purely to drive the graph. It renders
-    // silence: nothing in the block list writes to it.
-    std::unique_ptr<DeviceRenderer> m_clock;
+    // A session that only records has no output block to clock it, so a
+    // timer stands in to drive the graph. It touches no device at all.
+    std::unique_ptr<Renderer> m_clock;
     int m_rate = kDefaultRate;           // taken from the master endpoint
     std::mutex m_graph;                  // guards m_nodes / m_master vs Render()
     std::vector<float> m_bus, m_tmp, m_out;

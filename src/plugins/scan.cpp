@@ -1,8 +1,11 @@
 #include "plugins.h"
 #include "../util.h"
 
-#include <shlobj.h>
+#include <dirent.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 #include <algorithm>
+#include <cwchar>
 
 // ---------------------------------------------------------------------------
 // Finding plugins
@@ -51,35 +54,36 @@ bool EndsWith(const std::wstring& s, const wchar_t* suffix)
     return IEquals(s.substr(s.size() - n), suffix);
 }
 
-std::wstring KnownFolder(REFKNOWNFOLDERID id, const wchar_t* tail)
-{
-    wchar_t* base = nullptr;
-    std::wstring out;
-    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &base)) && base)
-    {
-        out = base;
-        out += tail;
-    }
-    if (base) CoTaskMemFree(base);
-    return out;
-}
-
 // Recursion is bounded: plugin folders nest a few levels at most, and a depth
 // limit is what stops a symbolic link loop turning a scan into a hang.
 void Walk(const std::wstring& folder, int depth, std::vector<PluginDesc>* out)
 {
     if (depth > 6) return;
 
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((folder + L"\\*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
+    DIR* dir = opendir(ToUtf8(folder).c_str());
+    if (!dir) return;
 
-    do
+    // Read in full and sorted before anything is loaded, so a scan lists the
+    // same folder the same way every time, and no plugin's initialisation
+    // runs with this directory handle open.
+    std::vector<std::wstring> names;
+    while (dirent* de = readdir(dir))
     {
-        const std::wstring name = fd.cFileName;
-        if (name == L"." || name == L"..") continue;
-        const std::wstring full = folder + L"\\" + name;
-        const bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const std::wstring name = FromUtf8(de->d_name);
+        if (name == L"." || name == L".." || name.empty()) continue;
+        names.push_back(name);
+    }
+    closedir(dir);
+    std::sort(names.begin(), names.end());
+
+    for (const std::wstring& name : names)
+    {
+        const std::wstring full = folder + L"/" + name;
+        // stat rather than lstat: distributions install plugins as symbolic
+        // links into a shared folder, and those are exactly what we are after.
+        struct stat st{};
+        if (stat(ToUtf8(full).c_str(), &st) != 0) continue;
+        const bool isDir = S_ISDIR(st.st_mode);
 
         if (EndsWith(name, L".clap") && !isDir)
         {
@@ -88,18 +92,39 @@ void Walk(const std::wstring& folder, int depth, std::vector<PluginDesc>* out)
         }
         if (EndsWith(name, L".vst3"))
         {
-            // Either a plain DLL or a bundle folder; the VST3 side works out
-            // which. A bundle is not descended into afterwards.
+            // Normally a bundle folder; the odd older plugin is a bare shared
+            // object with the .vst3 name. The VST3 side works out which. A
+            // bundle is not descended into afterwards.
             for (PluginDesc& d : ScanVst3Module(full)) out->push_back(d);
             continue;
         }
-        // A reparse point is followed only if it is not a mount point: those
-        // are how a folder ends up containing itself.
-        if (isDir && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-            Walk(full, depth + 1, out);
-    } while (FindNextFileW(h, &fd));
+        // A shared object loose in a plugin folder is a VST3 too if it has a
+        // plugin factory; anything else is quietly passed over.
+        if (EndsWith(name, L".so") && !isDir)
+        {
+            for (PluginDesc& d : ScanVst3Module(full)) out->push_back(d);
+            continue;
+        }
+        if (isDir) Walk(full, depth + 1, out);
+    }
+}
 
-    FindClose(h);
+void AddIfThere(std::vector<std::wstring>* out, const std::wstring& path)
+{
+    if (path.empty() || !DirectoryExists(path)) return;
+    // The lib and lib64 folders are the same folder on some distributions, and
+    // a folder listed twice would be scanned twice.
+    char* real = realpath(ToUtf8(path).c_str(), nullptr);
+    const std::wstring canon = real ? FromUtf8(real) : path;
+    free(real);
+    for (const std::wstring& have : *out)
+    {
+        char* r2 = realpath(ToUtf8(have).c_str(), nullptr);
+        const bool same = r2 && FromUtf8(r2) == canon;
+        free(r2);
+        if (same || have == path) return;
+    }
+    out->push_back(path);
 }
 
 }   // namespace
@@ -107,27 +132,45 @@ void Walk(const std::wstring& folder, int depth, std::vector<PluginDesc>* out)
 std::vector<PluginDesc> ScanPluginFolder(const std::wstring& folder)
 {
     std::vector<PluginDesc> out;
-    if (folder.empty()) return out;
-    DWORD attr = GetFileAttributesW(folder.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return out;
-    Walk(folder, 0, &out);
+    if (folder.empty() || !DirectoryExists(folder)) return out;
+    std::wstring f = folder;
+    while (f.size() > 1 && f.back() == L'/') f.pop_back();
+    if (f.size() >= 2 && f[0] == L'~' && f[1] == L'/') f = HomeDir() + f.substr(1);
+    Walk(f, 0, &out);
     return out;
 }
 
 std::vector<std::wstring> DefaultPluginFolders()
 {
     std::vector<std::wstring> out;
-    // Where each format's own specification says installers put things.
-    std::wstring vst3 = KnownFolder(FOLDERID_ProgramFilesCommon, L"\\VST3");
-    std::wstring clapAll = KnownFolder(FOLDERID_ProgramFilesCommon, L"\\CLAP");
-    std::wstring clapUser = KnownFolder(FOLDERID_LocalAppData, L"\\Programs\\Common\\CLAP");
+    const std::wstring home = HomeDir();
 
-    for (const std::wstring& p : { vst3, clapAll, clapUser })
+    // Where each format's own specification says installers put things: the
+    // user's own folder first, then the distribution's, then a local build's.
+    // CLAP_PATH is CLAP's own way of adding more, a list separated by colons.
+    AddIfThere(&out, home + L"/.clap");
+    if (const char* env = getenv("CLAP_PATH"))
     {
-        if (p.empty()) continue;
-        DWORD attr = GetFileAttributesW(p.c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        out.push_back(p);
+        std::wstring list = FromUtf8(env), item;
+        for (size_t i = 0; i <= list.size(); ++i)
+        {
+            if (i == list.size() || list[i] == L':')
+            {
+                AddIfThere(&out, item);
+                item.clear();
+            }
+            else item += list[i];
+        }
     }
+    AddIfThere(&out, L"/usr/lib/clap");
+    AddIfThere(&out, L"/usr/lib64/clap");
+    AddIfThere(&out, L"/usr/local/lib/clap");
+    AddIfThere(&out, L"/usr/local/lib64/clap");
+
+    AddIfThere(&out, home + L"/.vst3");
+    AddIfThere(&out, L"/usr/lib/vst3");
+    AddIfThere(&out, L"/usr/lib64/vst3");
+    AddIfThere(&out, L"/usr/local/lib/vst3");
+    AddIfThere(&out, L"/usr/local/lib64/vst3");
     return out;
 }

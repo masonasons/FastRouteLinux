@@ -1,30 +1,37 @@
 #include "audio.h"
 #include "util.h"
 
-#include <winhttp.h>
+#include <curl/curl.h>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <strings.h>
+#include <deque>
+#include <mutex>
 #include <vector>
 
-#include <mfapi.h>
-#include <mfidl.h>
-#include <mfreadwrite.h>
-#include <mferror.h>
-
 extern "C" {
+#define OV_EXCLUDE_STATIC_CALLBACKS   // the stock callback sets are for files
 #include <vorbis/vorbisfile.h>
 #include <opusfile.h>
-#include "resample.h"
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+#include <libswresample/swresample.h>
 }
+#include "resample.h"
 
 // ---------------------------------------------------------------------------
 // Internet audio streams
 //
 // Two decoders, because no one of them covers the formats people actually
-// stream. Windows decodes MP3, AAC and (from Windows 10) FLAC through Media
-// Foundation, which also does its own fetching, so those are handed to it
-// whole. Ogg Vorbis and Opus it does not decode dependably - this machine has
-// no Vorbis decoder at all and Windows 7 has neither - so those are fetched
-// here over WinHTTP and decoded by libvorbis and libopus.
+// stream. Ogg Vorbis and Opus go to libvorbis and libopus, the reference
+// decoders, which are built into FastRoute; everything else - MP3, AAC, FLAC,
+// and whatever other container turns up - goes to the system's FFmpeg. On
+// Windows that second path was Media Foundation, which fetched for itself; here
+// both paths read from the one curl connection, so a reconnect means the same
+// thing whichever decoder is behind it.
 //
 // Which one is used is decided by looking at the first bytes rather than the
 // file extension: an Icecast mount point rarely has one, and a Content-Type
@@ -33,114 +40,277 @@ extern "C" {
 
 namespace {
 
+static void SleepMs(int ms)
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
 // A stream that has stopped and is waiting to be retried should notice being
 // stopped promptly, so the wait is in small pieces.
 static bool SleepUnlessStopped(std::atomic<bool>& stop, int ms)
 {
     for (int left = ms; left > 0 && !stop.load(); left -= 100)
-        Sleep(left < 100 ? left : 100);
+        SleepMs(left < 100 ? left : 100);
     return !stop.load();
 }
 
 // ---------------------------------------------------------------------------
-// HTTP, for the Ogg path
+// HTTP, over curl
+//
+// curl hands data over as it arrives, through a callback; both decoders want
+// to pull it, a read at a time. So the transfer runs on curl's multi interface
+// from inside Read: when there is nothing buffered, Read lets curl run until
+// something is, and otherwise leaves the socket alone. That keeps the server's
+// own flow control working - a file over HTTP is not fetched any faster than
+// the stream block takes it - and needs no thread of its own.
+//
+// Proxies come from the usual environment variables (http_proxy, https_proxy,
+// no_proxy), which curl reads by itself, in place of WinHTTP's automatic proxy.
 // ---------------------------------------------------------------------------
+static void CurlGlobalInit()
+{
+    static std::once_flag once;
+    std::call_once(once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+}
+
 class HttpSource
 {
 public:
+    explicit HttpSource(std::atomic<bool>* stop) : m_stop(stop) {}
     ~HttpSource() { Close(); }
 
     bool Open(const std::wstring& url, std::wstring* err)
     {
         Close();
+        CurlGlobalInit();
 
-        URL_COMPONENTS uc{};
-        uc.dwStructSize = sizeof(uc);
-        wchar_t host[256] = { 0 }, path[2048] = { 0 };
-        uc.lpszHostName = host;      uc.dwHostNameLength = 255;
-        uc.lpszUrlPath  = path;      uc.dwUrlPathLength = 2047;
-        if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc))
+        const std::string u8 = ToUtf8(Trim(url));
+        std::string host;
         {
-            if (err) *err = L"That is not an address FastRoute can open: " + url;
+            CURLU* cu = curl_url();
+            char* h = nullptr;
+            const bool ok = cu &&
+                curl_url_set(cu, CURLUPART_URL, u8.c_str(), CURLU_GUESS_SCHEME) == CURLUE_OK &&
+                curl_url_get(cu, CURLUPART_HOST, &h, 0) == CURLUE_OK && h;
+            if (h) { host = h; curl_free(h); }
+            if (cu) curl_url_cleanup(cu);
+            if (!ok)
+            {
+                if (err) *err = L"That is not an address FastRoute can open: " + url;
+                return false;
+            }
+        }
+        m_host = FromUtf8(host);
+
+        m_easy = curl_easy_init();
+        m_multi = curl_multi_init();
+        if (!m_easy || !m_multi)
+        {
+            if (err) *err = L"No HTTP session could be opened.";
             return false;
         }
 
-        m_session = WinHttpOpen(L"FastRoute", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!m_session)   // the automatic proxy type is Windows 8.1 and later
-            m_session = WinHttpOpen(L"FastRoute", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!m_session) { Fail(err, L"No HTTP session could be opened"); return false; }
-
+        curl_easy_setopt(m_easy, CURLOPT_URL, u8.c_str());
+        // http and https only: a stream address is not a way to read files
+        // off this machine or anywhere else curl knows how to reach.
+        curl_easy_setopt(m_easy, CURLOPT_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(m_easy, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(m_easy, CURLOPT_DEFAULT_PROTOCOL, "http");
+        curl_easy_setopt(m_easy, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(m_easy, CURLOPT_MAXREDIRS, 10L);
+        curl_easy_setopt(m_easy, CURLOPT_USERAGENT, "FastRoute");
+        curl_easy_setopt(m_easy, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(m_easy, CURLOPT_ERRORBUFFER, m_errBuf);
+        curl_easy_setopt(m_easy, CURLOPT_WRITEFUNCTION, &HttpSource::OnData);
+        curl_easy_setopt(m_easy, CURLOPT_WRITEDATA, this);
         // A stalled stream must not wedge the thread; the read loop treats a
-        // timeout as a dropped connection and reconnects.
-        WinHttpSetTimeouts(m_session, 15000, 15000, 15000, 15000);
-
-        m_conn = WinHttpConnect(m_session, host, uc.nPort, 0);
-        if (!m_conn) { Fail(err, L"Could not reach " + std::wstring(host)); return false; }
-
-        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-        m_req = WinHttpOpenRequest(m_conn, L"GET", path, nullptr, WINHTTP_NO_REFERER,
-                                   WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-        if (!m_req) { Fail(err, L"The request could not be built"); return false; }
+        // timeout as a dropped connection and reconnects. Fifteen seconds to
+        // connect, and a connection that has carried nothing at all for
+        // fifteen seconds is a dead one.
+        curl_easy_setopt(m_easy, CURLOPT_CONNECTTIMEOUT, 15L);
+        curl_easy_setopt(m_easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(m_easy, CURLOPT_LOW_SPEED_TIME, 15L);
 
         // Shoutcast servers answer with metadata interleaved into the audio
         // unless asked not to. Not asking is how you get clicks every 8 KB.
-        WinHttpAddRequestHeaders(m_req, L"Icy-MetaData: 0\r\n", (DWORD)-1,
-                                 WINHTTP_ADDREQ_FLAG_ADD);
+        m_headers = curl_slist_append(m_headers, "Icy-MetaData: 0");
+        curl_easy_setopt(m_easy, CURLOPT_HTTPHEADER, m_headers);
+        // An old Shoutcast server answers "ICY 200 OK" rather than HTTP/1.x,
+        // which curl no longer recognises as a status line. Allowed through as
+        // HTTP/0.9, the whole answer arrives as the body, and the ICY header is
+        // read and taken off the front of it below.
+        curl_easy_setopt(m_easy, CURLOPT_HTTP09_ALLOWED, 1L);
 
-        if (!WinHttpSendRequest(m_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-            !WinHttpReceiveResponse(m_req, nullptr))
+        curl_multi_add_handle(m_multi, m_easy);
+
+        // Run until the first audio arrives, the transfer ends, or the
+        // fifteen seconds are up, so that a server that answers with an error
+        // page is reported as that rather than as audio nobody can decode.
+        const unsigned long long until = TickMs() + 15000;
+        while (m_buf.empty() && !m_done && TickMs() < until && !Stopped())
+            Pump(100);
+
+        long status = 0;
+        curl_easy_getinfo(m_easy, CURLINFO_RESPONSE_CODE, &status);
+        if (!TakeIcyHeader(until, &status, err)) return false;
+        if (m_buf.empty() && m_done && m_result != CURLE_OK)
         {
-            Fail(err, L"No answer from " + std::wstring(host));
+            if (err) *err = FormatW(L"No answer from %s (%s).", m_host.c_str(),
+                                    CurlText(m_result).c_str());
             return false;
         }
-
-        DWORD status = 0, len = sizeof(status);
-        WinHttpQueryHeaders(m_req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            nullptr, &status, &len, nullptr);
         if (status && (status < 200 || status >= 300))
         {
-            if (err) *err = FormatW(L"%s answered %lu rather than sending audio.",
-                                    host, status);
+            if (err) *err = FormatW(L"%s answered %ld rather than sending audio.",
+                                    m_host.c_str(), status);
+            return false;
+        }
+        if (m_buf.empty())
+        {
+            if (err) *err = m_done
+                ? FormatW(L"%s answered but sent nothing.", m_host.c_str())
+                : FormatW(L"%s did not answer within fifteen seconds.", m_host.c_str());
             return false;
         }
 
-        wchar_t type[256] = { 0 };
-        len = sizeof(type);
-        if (WinHttpQueryHeaders(m_req, WINHTTP_QUERY_CONTENT_TYPE, nullptr, type, &len, nullptr))
-            m_type = type;
+        const char* type = nullptr;
+        if (m_type.empty() &&
+            curl_easy_getinfo(m_easy, CURLINFO_CONTENT_TYPE, &type) == CURLE_OK && type)
+            m_type = FromUtf8(type);
         return true;
     }
 
     void Close()
     {
-        if (m_req) { WinHttpCloseHandle(m_req); m_req = nullptr; }
-        if (m_conn) { WinHttpCloseHandle(m_conn); m_conn = nullptr; }
-        if (m_session) { WinHttpCloseHandle(m_session); m_session = nullptr; }
+        if (m_multi && m_easy) curl_multi_remove_handle(m_multi, m_easy);
+        if (m_easy) { curl_easy_cleanup(m_easy); m_easy = nullptr; }
+        if (m_multi) { curl_multi_cleanup(m_multi); m_multi = nullptr; }
+        if (m_headers) { curl_slist_free_all(m_headers); m_headers = nullptr; }
+        m_buf.clear();
+        m_done = false;
+        m_result = CURLE_OK;
         m_type.clear();
     }
 
     // Blocking. 0 means the stream ended, which for a live source means it
-    // dropped; negative means it failed outright.
+    // dropped; negative means it failed outright or the block was stopped.
     int Read(void* buf, int n)
     {
-        if (!m_req || n <= 0) return -1;
-        DWORD got = 0;
-        if (!WinHttpReadData(m_req, buf, (DWORD)n, &got)) return -1;
-        return (int)got;
+        if (!m_easy || n <= 0) return -1;
+        while (m_buf.empty())
+        {
+            if (Stopped()) return -1;
+            if (m_done) return m_result == CURLE_OK ? 0 : -1;
+            Pump(100);
+        }
+        const size_t take = std::min(m_buf.size(), (size_t)n);
+        std::copy(m_buf.begin(), m_buf.begin() + (std::ptrdiff_t)take,
+                  static_cast<char*>(buf));
+        m_buf.erase(m_buf.begin(), m_buf.begin() + (std::ptrdiff_t)take);
+        return (int)take;
     }
 
     const std::wstring& ContentType() const { return m_type; }
 
 private:
-    void Fail(std::wstring* err, const std::wstring& what)
+    bool Stopped() const { return m_stop && m_stop->load(); }
+
+    // Waits until `n` bytes are buffered, or the transfer ends, or time is up.
+    void Fill(size_t n, unsigned long long until)
     {
-        if (err) *err = FormatW(L"%s (error %lu).", what.c_str(), GetLastError());
+        while (m_buf.size() < n && !m_done && TickMs() < until && !Stopped())
+            Pump(100);
     }
 
-    HINTERNET m_session = nullptr, m_conn = nullptr, m_req = nullptr;
+    // A Shoutcast v1 answer: "ICY 200 OK", headers, a blank line, audio. Its
+    // status is taken as an HTTP one and the header block is removed, so the
+    // decoders see only audio. False, with `err` set, for a header that never
+    // ends - which is not a stream at all.
+    bool TakeIcyHeader(unsigned long long until, long* status, std::wstring* err)
+    {
+        Fill(4, until);
+        if (m_buf.size() < 4 || !std::equal(m_buf.begin(), m_buf.begin() + 4, "ICY "))
+            return true;
+
+        const size_t kMax = 16384;
+        const char* kEnd = "\r\n\r\n";
+        size_t end = std::string::npos;
+        for (;;)
+        {
+            auto at = std::search(m_buf.begin(), m_buf.end(), kEnd, kEnd + 4);
+            if (at != m_buf.end()) { end = (size_t)(at - m_buf.begin()) + 4; break; }
+            if (m_buf.size() >= kMax || m_done || TickMs() >= until || Stopped()) break;
+            Fill(m_buf.size() + 1, until);
+        }
+        if (end == std::string::npos)
+        {
+            if (err) *err = FormatW(L"%s answered with a Shoutcast header that never ended.",
+                                    m_host.c_str());
+            return false;
+        }
+
+        const std::string head(m_buf.begin(), m_buf.begin() + (std::ptrdiff_t)end);
+        m_buf.erase(m_buf.begin(), m_buf.begin() + (std::ptrdiff_t)end);
+        *status = strtol(head.c_str() + 4, nullptr, 10);
+
+        // content-type, matched without regard to case as HTTP headers are.
+        size_t line = 0;
+        while ((line = head.find("\r\n", line)) != std::string::npos)
+        {
+            line += 2;
+            if (strncasecmp(head.c_str() + line, "content-type:", 13) == 0)
+            {
+                size_t v = line + 13, e = head.find("\r\n", v);
+                while (v < e && head[v] == ' ') ++v;
+                m_type = FromUtf8(head.substr(v, e - v));
+            }
+        }
+
+        // The audio proper has to have started too, as for any other answer.
+        Fill(1, until);
+        return true;
+    }
+
+    // One turn of curl: wait up to `ms` for the socket, then let it work.
+    void Pump(int ms)
+    {
+        int running = 0;
+        curl_multi_poll(m_multi, nullptr, 0, ms, nullptr);
+        curl_multi_perform(m_multi, &running);
+
+        int left = 0;
+        while (CURLMsg* msg = curl_multi_info_read(m_multi, &left))
+        {
+            if (msg->msg == CURLMSG_DONE && msg->easy_handle == m_easy)
+            {
+                m_done = true;
+                m_result = msg->data.result;
+            }
+        }
+        if (!running) m_done = true;
+    }
+
+    static size_t OnData(char* p, size_t size, size_t n, void* self)
+    {
+        HttpSource* me = static_cast<HttpSource*>(self);
+        me->m_buf.insert(me->m_buf.end(), p, p + size * n);
+        return size * n;
+    }
+
+    std::wstring CurlText(CURLcode rc) const
+    {
+        return FromUtf8(m_errBuf[0] ? m_errBuf : curl_easy_strerror(rc));
+    }
+
+    std::atomic<bool>* m_stop;
+    CURL* m_easy = nullptr;
+    CURLM* m_multi = nullptr;
+    curl_slist* m_headers = nullptr;
+    std::deque<char> m_buf;
+    bool m_done = false;
+    CURLcode m_result = CURLE_OK;
+    char m_errBuf[CURL_ERROR_SIZE] = { 0 };
+    std::wstring m_host;
     std::wstring m_type;
 };
 
@@ -160,6 +330,27 @@ public:
     // treating that as the end would reconnect every few milliseconds.
     virtual int Read(std::vector<float>& out) = 0;
 };
+
+// Down to stereo: everything past the second channel is folded in, and mono
+// is doubled, so the bus always gets two. Planar in, interleaved out.
+static void FoldToStereo(const float* const* pcm, int channels, size_t frames,
+                         std::vector<float>& stereo)
+{
+    stereo.resize(frames * kChannels);
+    for (size_t i = 0; i < frames; ++i)
+    {
+        float l = pcm[0][i];
+        float r = (channels > 1) ? pcm[1][i] : l;
+        for (int c = 2; c < channels; ++c)
+        {
+            float extra = pcm[c][i] * 0.5f;
+            l += extra;
+            r += extra;
+        }
+        stereo[i * kChannels + 0] = l;
+        stereo[i * kChannels + 1] = r;
+    }
+}
 
 // The read callback both vorbisfile and opusfile take has the same shape.
 static int OggRead(void* src, unsigned char* buf, int n)
@@ -206,22 +397,14 @@ public:
         // A hole is a gap in the stream, not the end of it: keep going.
         if (got < 0)  return (got == OV_HOLE) ? kNothingYet : kFailed;
 
-        // Down to stereo: everything past the second channel is folded in, and
-        // mono is doubled, so the bus always gets two.
-        m_stereo.resize((size_t)got * kChannels);
-        for (long i = 0; i < got; ++i)
+        // A chained stream can change its rate or channel count at a new
+        // logical stream, which is how some servers move between programmes.
+        if (vorbis_info* vi = ov_info(&m_vf, -1))
         {
-            float l = pcm[0][i];
-            float r = (m_channels > 1) ? pcm[1][i] : l;
-            for (int c = 2; c < m_channels; ++c)
-            {
-                float extra = pcm[c][i] * 0.5f;
-                l += extra;
-                r += extra;
-            }
-            m_stereo[(size_t)i * kChannels + 0] = l;
-            m_stereo[(size_t)i * kChannels + 1] = r;
+            m_channels = vi->channels;
+            m_conv.Prepare(vi->rate, m_rateOut);
         }
+        FoldToStereo(pcm, m_channels, (size_t)got, m_stereo);
 
         out.clear();
         m_conv.Run(m_stereo.data(), (size_t)got, out);
@@ -284,121 +467,236 @@ private:
     Converter m_conv;
 };
 
-// Everything Windows does decode: MP3, AAC, FLAC on Windows 10, WMA, and any
-// container Media Foundation knows. It fetches the URL itself.
-class MfDecoder : public Decoder
+// Everything else: MP3, AAC (raw ADTS or in MP4), FLAC, and any container the
+// system's FFmpeg knows. It reads from the same connection the sniff came
+// from, through a custom AVIOContext, so the bytes already taken for the
+// sniff are handed over first and nothing is fetched twice.
+//
+// FFmpeg is only asked to demux and decode. The fold to stereo and the rate
+// conversion are the same as the Ogg path's, so a stream sounds the same
+// whichever decoder it happens to land on.
+class FfDecoder : public Decoder
 {
 public:
-    MfDecoder(std::wstring url, int rate) : m_url(std::move(url)), m_rate(rate) {}
+    FfDecoder(HttpSource* http, int rateOut) : m_http(http), m_rateOut(rateOut) {}
 
-    ~MfDecoder() override
+    ~FfDecoder() override
     {
-        if (m_reader) m_reader->Release();
-        if (m_up) MFShutdown();
+        if (m_frame) av_frame_free(&m_frame);
+        if (m_pkt) av_packet_free(&m_pkt);
+        if (m_swr) swr_free(&m_swr);
+        if (m_dec) avcodec_free_context(&m_dec);
+        if (m_fmt) avformat_close_input(&m_fmt);
+        if (m_io)
+        {
+            av_freep(&m_io->buffer);
+            avio_context_free(&m_io);
+        }
     }
 
-    bool Start(std::wstring* err)
+    bool Start(const std::vector<char>& sniff, std::wstring* err)
     {
-        if (!MediaFoundationAvailable())
-        {
-            if (err) *err = L"This edition of Windows has no Media Foundation, so "
-                            L"only Ogg Vorbis and Opus streams can be played.";
-            return false;
-        }
-        if (FAILED(MFStartup(MF_VERSION)))
-        {
-            if (err) *err = L"Media Foundation could not start.";
-            return false;
-        }
-        m_up = true;
+        // FFmpeg's warnings about a stream's quirks (a missing Xing header,
+        // timestamps it could not adjust) are about streams that play fine,
+        // and there is nobody reading stderr to tell. Errors still get through.
+        static std::once_flag quiet;
+        std::call_once(quiet, [] { if (av_log_get_level() > AV_LOG_ERROR) av_log_set_level(AV_LOG_ERROR); });
 
-        IMFAttributes* attrs = nullptr;
-        if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs)
-            attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+        m_sniff = sniff;
 
-        HRESULT hr = MFCreateSourceReaderFromURL(m_url.c_str(), attrs, &m_reader);
-        if (attrs) attrs->Release();
-        if (FAILED(hr))
+        const int ioSize = 16384;
+        unsigned char* ioBuf = static_cast<unsigned char*>(av_malloc(ioSize));
+        if (!ioBuf) { if (err) *err = L"Out of memory."; return false; }
+        m_io = avio_alloc_context(ioBuf, ioSize, 0, this, &FfDecoder::IoRead,
+                                  nullptr, nullptr);
+        if (!m_io) { av_free(ioBuf); if (err) *err = L"Out of memory."; return false; }
+        m_io->seekable = 0;    // a stream, not a file
+
+        m_fmt = avformat_alloc_context();
+        if (!m_fmt) { if (err) *err = L"Out of memory."; return false; }
+        m_fmt->pb = m_io;
+        m_fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+        // Enough to recognise anything and to find a first frame, without
+        // sitting on a slow stream for seconds before it starts to play.
+        m_fmt->probesize = 256 * 1024;
+        m_fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+
+        int rc = avformat_open_input(&m_fmt, nullptr, nullptr, nullptr);
+        if (rc < 0)
         {
+            m_fmt = nullptr;   // freed by the failed open
             if (err) *err = FormatW(
-                L"Windows could not open that stream (%s). If it is Ogg Vorbis or "
-                L"Opus, FastRoute decodes those itself, so the address is probably "
-                L"wrong or the server is not answering.", HrText(hr).c_str());
+                L"That stream is in no format FFmpeg recognises (%s). The address "
+                L"may be a web page rather than the stream itself.", AvText(rc).c_str());
+            return false;
+        }
+        rc = avformat_find_stream_info(m_fmt, nullptr);
+        if (rc < 0)
+        {
+            if (err) *err = FormatW(L"The stream could not be read (%s).", AvText(rc).c_str());
             return false;
         }
 
-        m_reader->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
-        m_reader->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
-
-        // Asking for plain PCM at the session's rate makes the reader insert
-        // whatever decoder and resampler it needs behind the scenes.
-        IMFMediaType* pcm = nullptr;
-        if (SUCCEEDED(MFCreateMediaType(&pcm)) && pcm)
+        const AVCodec* codec = nullptr;
+        m_stream = av_find_best_stream(m_fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
+        if (m_stream < 0 || !codec)
         {
-            pcm->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-            pcm->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-            pcm->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-            pcm->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, (UINT32)m_rate);
-            pcm->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kChannels);
-            pcm->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, kChannels * 2);
-            pcm->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT32)(m_rate * kChannels * 2));
-            pcm->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
-            hr = m_reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-                                               nullptr, pcm);
-            pcm->Release();
-        }
-        if (FAILED(hr))
-        {
-            if (err) *err = FormatW(
-                L"Windows opened that stream but will not decode it to %d Hz stereo "
-                L"(%s). It may be a format this Windows has no decoder for.",
-                m_rate, HrText(hr).c_str());
+            if (err) *err = (m_stream == AVERROR_DECODER_NOT_FOUND)
+                ? std::wstring(L"This system's FFmpeg has no decoder for that stream's format.")
+                : std::wstring(L"That stream has no audio in it.");
             return false;
         }
+        // Everything else in the container is dropped at the demuxer.
+        for (unsigned i = 0; i < m_fmt->nb_streams; ++i)
+            if ((int)i != m_stream) m_fmt->streams[i]->discard = AVDISCARD_ALL;
+
+        m_dec = avcodec_alloc_context3(codec);
+        if (!m_dec ||
+            avcodec_parameters_to_context(m_dec, m_fmt->streams[m_stream]->codecpar) < 0 ||
+            (rc = avcodec_open2(m_dec, codec, nullptr)) < 0)
+        {
+            if (err) *err = FormatW(L"The %hs decoder would not start.", codec->name);
+            return false;
+        }
+
+        m_frame = av_frame_alloc();
+        m_pkt = av_packet_alloc();
+        if (!m_frame || !m_pkt) { if (err) *err = L"Out of memory."; return false; }
         return true;
     }
 
     int Read(std::vector<float>& out) override
     {
-        if (!m_reader) return -1;
+        out.clear();
 
-        DWORD flags = 0;
-        IMFSample* sample = nullptr;
-        HRESULT hr = m_reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-                                          0, nullptr, &flags, nullptr, &sample);
-        if (FAILED(hr)) { if (sample) sample->Release(); return kFailed; }
-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+        // Anything the decoder already holds goes first: one packet can make
+        // more than one frame.
+        int rc = avcodec_receive_frame(m_dec, m_frame);
+        if (rc >= 0) return Convert(out);
+        if (rc == AVERROR_EOF) return kEnded;
+
+        rc = av_read_frame(m_fmt, m_pkt);
+        if (rc == AVERROR(EAGAIN)) return kNothingYet;
+        if (rc == AVERROR_EOF)
         {
-            if (sample) sample->Release();
+            // The connection ended. A live source has dropped, a file has
+            // finished; either way the caller decides whether to go again.
             return kEnded;
         }
-        if (!sample) { out.clear(); return kNothingYet; }
+        if (rc < 0) return kFailed;
 
-        IMFMediaBuffer* buf = nullptr;
-        int frames = 0;
-        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf)
+        if (m_pkt->stream_index == m_stream)
         {
-            BYTE* p = nullptr;
-            DWORD len = 0;
-            if (SUCCEEDED(buf->Lock(&p, nullptr, &len)))
+            rc = avcodec_send_packet(m_dec, m_pkt);
+            // A damaged packet is a gap in the stream, not the end of it.
+            if (rc < 0 && rc != AVERROR(EAGAIN) && rc != AVERROR_INVALIDDATA)
             {
-                frames = (int)(len / (kChannels * 2));
-                out.resize((size_t)frames * kChannels);
-                const short* pcm = reinterpret_cast<const short*>(p);
-                for (size_t i = 0; i < out.size(); ++i) out[i] = pcm[i] / 32768.0f;
-                buf->Unlock();
+                av_packet_unref(m_pkt);
+                return kFailed;
             }
-            buf->Release();
         }
-        sample->Release();
-        return frames;
+        av_packet_unref(m_pkt);
+
+        rc = avcodec_receive_frame(m_dec, m_frame);
+        if (rc >= 0) return Convert(out);
+        return kNothingYet;
     }
 
 private:
-    std::wstring m_url;
-    int m_rate;
-    IMFSourceReader* m_reader = nullptr;
-    bool m_up = false;
+    static int IoRead(void* opaque, uint8_t* buf, int size)
+    {
+        FfDecoder* me = static_cast<FfDecoder*>(opaque);
+        if (me->m_sniffAt < me->m_sniff.size())
+        {
+            const size_t take = std::min(me->m_sniff.size() - me->m_sniffAt, (size_t)size);
+            memcpy(buf, me->m_sniff.data() + me->m_sniffAt, take);
+            me->m_sniffAt += take;
+            return (int)take;
+        }
+        const int got = me->m_http->Read(buf, size);
+        if (got == 0) return AVERROR_EOF;
+        if (got < 0) return AVERROR(EIO);
+        return got;
+    }
+
+    // One decoded frame, whatever its sample format, to stereo at the session
+    // rate. libswresample only changes the sample format here (to planar
+    // float); the rest is the shared fold and Converter.
+    int Convert(std::vector<float>& out)
+    {
+        const int channels = m_frame->ch_layout.nb_channels;
+        const int frames = m_frame->nb_samples;
+        if (channels <= 0 || frames <= 0 || m_frame->sample_rate <= 0)
+        {
+            av_frame_unref(m_frame);
+            return kNothingYet;
+        }
+
+        // Rebuilt when the format changes, which a stream is entitled to do
+        // between programmes.
+        if (!m_swr || m_swrFmt != m_frame->format || m_swrChannels != channels ||
+            m_swrRate != m_frame->sample_rate)
+        {
+            if (m_swr) swr_free(&m_swr);
+            if (swr_alloc_set_opts2(&m_swr, &m_frame->ch_layout, AV_SAMPLE_FMT_FLTP,
+                                    m_frame->sample_rate, &m_frame->ch_layout,
+                                    (AVSampleFormat)m_frame->format,
+                                    m_frame->sample_rate, 0, nullptr) < 0 ||
+                swr_init(m_swr) < 0)
+            {
+                av_frame_unref(m_frame);
+                return kFailed;
+            }
+            m_swrFmt = m_frame->format;
+            m_swrChannels = channels;
+            m_swrRate = m_frame->sample_rate;
+        }
+
+        m_planes.resize((size_t)channels);
+        m_planePtrs.resize((size_t)channels);
+        for (int c = 0; c < channels; ++c)
+        {
+            m_planes[(size_t)c].resize((size_t)frames);
+            m_planePtrs[(size_t)c] = m_planes[(size_t)c].data();
+        }
+        const int got = swr_convert(m_swr, reinterpret_cast<uint8_t**>(m_planePtrs.data()),
+                                    frames, const_cast<const uint8_t**>(m_frame->extended_data),
+                                    frames);
+        const int rate = m_frame->sample_rate;
+        av_frame_unref(m_frame);
+        if (got <= 0) return kNothingYet;
+
+        FoldToStereo(m_planePtrs.data(), channels, (size_t)got, m_stereo);
+        m_conv.Prepare(rate, m_rateOut);
+        m_conv.Run(m_stereo.data(), (size_t)got, out);
+        return (int)(out.size() / kChannels);
+    }
+
+    static std::wstring AvText(int code)
+    {
+        char buf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
+        av_strerror(code, buf, sizeof(buf));
+        return FromUtf8(buf);
+    }
+
+    HttpSource* m_http;
+    int m_rateOut;
+    std::vector<char> m_sniff;
+    size_t m_sniffAt = 0;
+
+    AVIOContext* m_io = nullptr;
+    AVFormatContext* m_fmt = nullptr;
+    AVCodecContext* m_dec = nullptr;
+    int m_stream = -1;
+    AVFrame* m_frame = nullptr;
+    AVPacket* m_pkt = nullptr;
+
+    SwrContext* m_swr = nullptr;
+    int m_swrFmt = -1, m_swrChannels = 0, m_swrRate = 0;
+    std::vector<std::vector<float>> m_planes;
+    std::vector<float*> m_planePtrs;
+    std::vector<float> m_stereo;
+    Converter m_conv;
 };
 
 // ---------------------------------------------------------------------------
@@ -414,18 +712,27 @@ public:
 
     bool Start(std::wstring* err) override
     {
-        m_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_stop = false;
+        m_ready = false;
+        m_initOk = false;
+        m_initErr.clear();
         m_thread = std::thread([this] { ThreadMain(); });
 
         // Opening a network stream is not instant, and a session that says it
         // is running should be running. Wait, but not indefinitely.
-        WaitForSingleObject(m_ready, 15000);
-        if (!m_initOk)
+        bool ok = false;
+        std::wstring why;
         {
-            if (err) *err = m_initErr.empty()
+            std::unique_lock<std::mutex> g(m_readyLock);
+            m_readyCv.wait_for(g, std::chrono::seconds(15), [this] { return m_ready; });
+            ok = m_initOk;
+            why = m_initErr;
+        }
+        if (!ok)
+        {
+            if (err) *err = why.empty()
                 ? FormatW(L"%s did not answer within fifteen seconds.", m_url.c_str())
-                : m_initErr;
+                : why;
             Stop();
             return false;
         }
@@ -436,28 +743,24 @@ public:
     {
         m_stop = true;
         if (m_thread.joinable()) m_thread.join();
-        if (m_ready) { CloseHandle(m_ready); m_ready = nullptr; }
     }
 
 private:
     void ThreadMain()
     {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         m_ring.PrimeSilence(m_prime);
 
         bool first = true;
         while (!m_stop.load())
         {
             std::wstring err;
-            HttpSource http;
+            HttpSource http(&m_stop);
             std::unique_ptr<Decoder> dec = Connect(http, &err);
 
             if (first)
             {
                 // Only the first attempt decides whether the session starts.
-                m_initOk = (dec != nullptr);
-                m_initErr = err;
-                SetEvent(m_ready);
+                Answer(dec != nullptr, err);
                 first = false;
                 if (!dec && !m_reconnect) break;
             }
@@ -473,15 +776,23 @@ private:
             if (!SleepUnlessStopped(m_stop, m_retry * 1000)) break;
         }
 
-        if (!m_initOk) SetEvent(m_ready);   // a failure with no retry still answers
-        CoUninitialize();
+        if (first) Answer(false, std::wstring());   // stopped before it could try
+    }
+
+    void Answer(bool ok, const std::wstring& err)
+    {
+        {
+            std::lock_guard<std::mutex> g(m_readyLock);
+            m_initOk = ok;
+            m_initErr = err;
+            m_ready = true;
+        }
+        m_readyCv.notify_all();
     }
 
     // Reads the first bytes and picks the decoder from what is actually there.
     std::unique_ptr<Decoder> Connect(HttpSource& http, std::wstring* err)
     {
-        // Media Foundation fetches for itself, so the probe is only worth doing
-        // for the Ogg path; but the probe is what tells us which path it is.
         if (!http.Open(m_url, err)) return nullptr;
 
         std::vector<char> sniff;
@@ -513,11 +824,14 @@ private:
             return std::unique_ptr<Decoder>(d.release());
         }
 
-        // Not Ogg, so Windows can have it. Our own connection is dropped:
-        // Media Foundation opens its own.
-        http.Close();
-        std::unique_ptr<MfDecoder> d(new MfDecoder(m_url, m_rate));
-        if (!d->Start(err)) return nullptr;
+        // Not Ogg, so FFmpeg can have it, on the same connection.
+        if (sniff.empty())
+        {
+            if (err) *err = L"The stream ended before any audio arrived.";
+            return nullptr;
+        }
+        std::unique_ptr<FfDecoder> d(new FfDecoder(&http, m_rate));
+        if (!d->Start(sniff, err)) return nullptr;
         return std::unique_ptr<Decoder>(d.release());
     }
 
@@ -528,7 +842,7 @@ private:
         {
             int frames = dec.Read(out);
             if (frames == kFailed || frames == kEnded) return;   // caller reconnects
-            if (frames == kNothingYet) { Sleep(5); continue; }
+            if (frames == kNothingYet) continue;   // the reads block; no need to sleep
 
             NotePacket((unsigned)frames);
 
@@ -547,7 +861,7 @@ private:
             size_t at = 0;
             while (at < (size_t)frames && !m_stop.load())
             {
-                while (!m_stop.load() && m_ring.Count() > m_prime) Sleep(10);
+                while (!m_stop.load() && m_ring.Count() > m_prime) SleepMs(10);
                 if (m_stop.load()) return;
 
                 size_t take = (size_t)frames - at;
@@ -561,7 +875,9 @@ private:
     std::wstring m_url;
     bool m_reconnect;
     int m_retry;
-    HANDLE m_ready = nullptr;
+    std::mutex m_readyLock;
+    std::condition_variable m_readyCv;
+    bool m_ready = false;
     bool m_initOk = false;
     std::wstring m_initErr;
 };

@@ -3,6 +3,7 @@
 #include "resample.h"
 #include "util.h"
 
+#include <cstring>
 #include <mutex>
 #include <thread>
 
@@ -303,7 +304,7 @@ private:
     void Enqueue(uint32_t seq, const unsigned char* buf, int got,
                  unsigned long long atFrames)
     {
-        const unsigned long long now = GetTickCount64();
+        const unsigned long long now = TickMs();
         m_lastArrival = now;
 
         if (!m_flowing)
@@ -703,7 +704,7 @@ private:
                 else TakeFastRoute(buf, got, from);
             }
 
-            const unsigned long long now = GetTickCount64();
+            const unsigned long long now = TickMs();
 
             // Every pass, not only when something arrived: a packet whose turn
             // has come and gone has to be given up on even if nothing else is

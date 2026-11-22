@@ -1,4 +1,5 @@
 #include "plugins.h"
+#include "runloop.h"
 #include "../util.h"
 
 #include "pluginterfaces/base/funknown.h"
@@ -11,7 +12,13 @@
 #include "pluginterfaces/vst/ivstmessage.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 
+#include <dirent.h>
+#include <dlfcn.h>
+#include <poll.h>
+#include <sys/stat.h>
+
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -32,22 +39,61 @@
 // A plugin is two halves that may or may not be the same object: a component,
 // which processes audio, and a controller, which owns the parameters and the
 // editor. Keeping them talking to each other is the host's job too.
+//
+// Linux adds one more object to the list: Linux::IRunLoop, through which an
+// editor asks the host to watch its X11 connection and run its timers. It is
+// handed out by the plug frame and by the host context, which are the two
+// places the SDK says a plugin may look for it, and it files everything in the
+// shared registry in runloop.h.
 // ---------------------------------------------------------------------------
 
 using namespace Steinberg;
 
 namespace {
 
+// Steinberg's TChar is UTF-16 everywhere. On Windows that was wchar_t and a
+// cast did the job; here wchar_t is UTF-32, so the surrogate pairs are worked
+// out by hand.
 std::wstring FromUtf16(const Vst::TChar* s)
 {
-    // Steinberg's TChar is UTF-16, the same as wchar_t on Windows.
-    return s ? std::wstring(reinterpret_cast<const wchar_t*>(s)) : std::wstring();
+    std::wstring out;
+    if (!s) return out;
+    for (size_t i = 0; s[i]; ++i)
+    {
+        unsigned c = (unsigned)(uint16_t)s[i];
+        if (c >= 0xD800 && c < 0xDC00 && s[i + 1])
+        {
+            const unsigned lo = (unsigned)(uint16_t)s[i + 1];
+            if (lo >= 0xDC00 && lo < 0xE000)
+            {
+                c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+                ++i;
+            }
+        }
+        out += (wchar_t)c;
+    }
+    return out;
 }
 
 void ToUtf16(const std::wstring& in, Vst::TChar* out, int max)
 {
-    int n = (int)(std::min)((size_t)(max - 1), in.size());
-    for (int i = 0; i < n; ++i) out[i] = (Vst::TChar)in[(size_t)i];
+    int n = 0;
+    for (wchar_t wc : in)
+    {
+        unsigned c = (unsigned)wc;
+        if (c >= 0x10000)
+        {
+            if (n + 2 > max - 1) break;
+            c -= 0x10000;
+            out[n++] = (Vst::TChar)(0xD800 + (c >> 10));
+            out[n++] = (Vst::TChar)(0xDC00 + (c & 0x3FF));
+        }
+        else
+        {
+            if (n + 1 > max - 1) break;
+            out[n++] = (Vst::TChar)c;
+        }
+    }
     out[n] = 0;
 }
 
@@ -78,37 +124,59 @@ bool TuidFromHex(const std::wstring& hex, TUID uid)
     return true;
 }
 
-// A .vst3 on Windows is either a plain DLL or a bundle folder that contains
-// one. Both are in the wild, so both are tried.
+// A .vst3 on Linux is a bundle folder, <name>.vst3/Contents/x86_64-linux/
+// <name>.so. Older plugins shipped the shared object bare, sometimes with the
+// .vst3 name and sometimes as a plain .so; both of those are still about, so
+// a path that is a file is taken to be the binary itself.
 std::wstring ModuleBinary(const std::wstring& path)
 {
-    DWORD attr = GetFileAttributesW(path.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES) return L"";
-    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return path;
+    struct stat st{};
+    if (stat(ToUtf8(path).c_str(), &st) != 0) return L"";
+    if (!S_ISDIR(st.st_mode)) return path;
 
     std::wstring leaf = path;
-    size_t slash = leaf.find_last_of(L'\\');
+    while (leaf.size() > 1 && leaf.back() == L'/') leaf.pop_back();
+    size_t slash = leaf.find_last_of(L'/');
     if (slash != std::wstring::npos) leaf = leaf.substr(slash + 1);
+    if (leaf.size() > 5 && IEquals(leaf.substr(leaf.size() - 5), L".vst3"))
+        leaf = leaf.substr(0, leaf.size() - 5);
 
-    const wchar_t* arches[] = { L"x86_64-win", L"Windows", L"x86_64" };
-    for (const wchar_t* a : arches)
+    const std::wstring dir = path + L"/Contents/x86_64-linux/";
+    std::wstring cand = dir + leaf + L".so";
+    if (stat(ToUtf8(cand).c_str(), &st) == 0 && S_ISREG(st.st_mode)) return cand;
+
+    // A bundle renamed after it was built keeps its binary's old name. The
+    // folder only ever holds the one, so whatever .so is there is it.
+    std::wstring only;
+    if (DIR* d = opendir(ToUtf8(dir).c_str()))
     {
-        std::wstring cand = path + L"\\Contents\\" + a + L"\\" + leaf;
-        DWORD at = GetFileAttributesW(cand.c_str());
-        if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY))
-            return cand;
+        while (dirent* de = readdir(d))
+        {
+            const std::string n = de->d_name;
+            if (n.size() > 3 && n.compare(n.size() - 3, 3, ".so") == 0)
+            {
+                only = dir + FromUtf8(n);
+                break;
+            }
+        }
+        closedir(d);
     }
-    return L"";
+    return only;
 }
 
 // --- the loaded module -----------------------------------------------------
-typedef bool (PLUGIN_API* PFN_InitDll)();
-typedef bool (PLUGIN_API* PFN_ExitDll)();
+// On Linux a module is entered and left explicitly: ModuleEntry gets the
+// library's own handle before anything else is asked of it, and ModuleExit
+// pairs with it. The SDK says both are required, and plugins built with it
+// keep their global state between the two.
+typedef bool (PLUGIN_API* PFN_ModuleEntry)(void*);
+typedef bool (PLUGIN_API* PFN_ModuleExit)();
 typedef IPluginFactory* (PLUGIN_API* PFN_GetFactory)();
 
 struct Module
 {
-    HMODULE dll = nullptr;
+    void* dll = nullptr;
+    PFN_ModuleExit exit = nullptr;
     IPluginFactory* factory = nullptr;
     std::wstring path;
     int refs = 0;
@@ -121,37 +189,53 @@ Module* AcquireModule(const std::wstring& path, std::wstring* err)
 {
     std::lock_guard<std::mutex> g(g_modLock);
     for (Module* m : g_modules)
-        if (IEquals(m->path, path)) { ++m->refs; return m; }
+        if (m->path == path) { ++m->refs; return m; }
 
     std::wstring binary = ModuleBinary(path);
     if (binary.empty())
     {
-        if (err) *err = FormatW(L"%s does not contain a 64 bit Windows plugin.",
+        if (err) *err = FormatW(L"%s does not contain a 64 bit Linux plugin.",
                                 path.c_str());
         return nullptr;
     }
 
-    HMODULE dll = LoadLibraryExW(binary.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    // RTLD_LOCAL for the same reason as the CLAP host: two plugins built on
+    // different versions of the same framework must not share its symbols.
+    void* dll = dlopen(ToUtf8(binary).c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!dll)
     {
+        const char* why = dlerror();
         if (err) *err = FormatW(L"%s could not be loaded. %s", binary.c_str(),
-                                HrText(HRESULT_FROM_WIN32(GetLastError())).c_str());
+                                why ? FromUtf8(why).c_str() : L"");
         return nullptr;
     }
 
-    auto init = (PFN_InitDll)GetProcAddress(dll, "InitDll");
-    if (init && !init())
+    // Looked up before ModuleEntry is called, so that a shared object which is
+    // not a VST3 at all is put down again without any of its code being run
+    // beyond its constructors.
+    auto getFactory = (PFN_GetFactory)dlsym(dll, "GetPluginFactory");
+    if (!getFactory)
     {
-        FreeLibrary(dll);
+        dlclose(dll);
+        if (err) *err = FormatW(L"%s is not a VST3 plugin: it has no plugin factory.",
+                                path.c_str());
+        return nullptr;
+    }
+
+    auto entry = (PFN_ModuleEntry)dlsym(dll, "ModuleEntry");
+    auto exitFn = (PFN_ModuleExit)dlsym(dll, "ModuleExit");
+    if (entry && !entry(dll))
+    {
+        dlclose(dll);
         if (err) *err = FormatW(L"%s refused to initialise.", binary.c_str());
         return nullptr;
     }
 
-    auto getFactory = (PFN_GetFactory)GetProcAddress(dll, "GetPluginFactory");
-    IPluginFactory* factory = getFactory ? getFactory() : nullptr;
+    IPluginFactory* factory = getFactory();
     if (!factory)
     {
-        FreeLibrary(dll);
+        if (exitFn) exitFn();
+        dlclose(dll);
         if (err) *err = FormatW(L"%s is not a VST3 plugin: it has no plugin factory.",
                                 path.c_str());
         return nullptr;
@@ -159,6 +243,7 @@ Module* AcquireModule(const std::wstring& path, std::wstring* err)
 
     Module* m = new Module();
     m->dll = dll;
+    m->exit = exitFn;
     m->factory = factory;
     m->path = path;
     m->refs = 1;
@@ -175,9 +260,11 @@ void ReleaseModule(Module* m)
     for (size_t i = g_modules.size(); i-- > 0; )
         if (g_modules[i] == m) g_modules.erase(g_modules.begin() + (ptrdiff_t)i);
     if (m->factory) m->factory->release();
-    // ExitDll is deliberately not called and the library is not freed. See the
-    // same decision in the CLAP host: unmapping a plugin's code underneath its
-    // own worker threads is not worth the address space it recovers.
+    // ModuleExit pairs with ModuleEntry, as the SDK requires; the next acquire
+    // enters it again. The library itself is deliberately not unloaded. See
+    // the same decision in the CLAP host: unmapping a plugin's code underneath
+    // its own worker threads is not worth the address space it recovers.
+    if (m->exit) m->exit();
     delete m;
 }
 
@@ -310,16 +397,121 @@ public:
     tresult PLUGIN_API restartComponent(int32) override { return kResultOk; }
 };
 
-// The plugin's editor asking to be resized.
+// The host's event loop, as far as a plugin is concerned. One per instance,
+// with the instance as the owner in the shared registry, so closing the
+// plugin takes away whatever it forgot to unregister.
+//
+// The handlers are the plugin's objects and are reference counted properly:
+// one reference per registration, given back on unregistering, so a handler
+// cannot be freed while the pump might still call it.
+class RunLoop : public Linux::IRunLoop
+{
+public:
+    void* owner = nullptr;
+
+    ~RunLoop() { Shutdown(); }
+
+    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override
+    {
+        QUERY_INTERFACE(iid, obj, FUnknown::iid, Linux::IRunLoop)
+        QUERY_INTERFACE(iid, obj, Linux::IRunLoop::iid, Linux::IRunLoop)
+        *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef() override { return 1000; }
+    uint32 PLUGIN_API release() override { return 1000; }
+
+    tresult PLUGIN_API registerEventHandler(Linux::IEventHandler* handler,
+                                            Linux::FileDescriptor fd) override
+    {
+        if (!handler || fd < 0) return kInvalidArgument;
+        handler->addRef();
+        Hold(handler);
+        // The SDK's own hosts call the handler when the descriptor is
+        // readable; that is all an X11 connection ever needs.
+        RunLoopAddFd(owner, handler, fd, POLLIN,
+                     [handler](int f, int) { handler->onFDIsSet(f); });
+        return kResultTrue;
+    }
+    tresult PLUGIN_API unregisterEventHandler(Linux::IEventHandler* handler) override
+    {
+        if (!handler) return kInvalidArgument;
+        RunLoopRemoveFdsByKey(owner, handler);
+        Drop(handler);
+        return kResultTrue;
+    }
+    tresult PLUGIN_API registerTimer(Linux::ITimerHandler* handler,
+                                     Linux::TimerInterval ms) override
+    {
+        if (!handler) return kInvalidArgument;
+        handler->addRef();
+        Hold(handler);
+        RunLoopAddTimer(owner, handler, (unsigned)ms, [handler] { handler->onTimer(); });
+        return kResultTrue;
+    }
+    tresult PLUGIN_API unregisterTimer(Linux::ITimerHandler* handler) override
+    {
+        if (!handler) return kInvalidArgument;
+        RunLoopRemoveTimersByKey(owner, handler);
+        Drop(handler);
+        return kResultTrue;
+    }
+
+    // Everything still registered, gone, and the references given back.
+    void Shutdown()
+    {
+        if (owner) RunLoopRemoveOwner(owner);
+        std::vector<FUnknown*> held;
+        {
+            std::lock_guard<std::mutex> g(m_lock);
+            held.swap(m_held);
+        }
+        for (FUnknown* h : held) h->release();
+    }
+
+private:
+    void Hold(FUnknown* h)
+    {
+        std::lock_guard<std::mutex> g(m_lock);
+        m_held.push_back(h);
+    }
+    // Every reference this handler was given, back: a handler unregistered
+    // once lets go of all its descriptors at once.
+    void Drop(FUnknown* h)
+    {
+        int n = 0;
+        {
+            std::lock_guard<std::mutex> g(m_lock);
+            for (size_t i = m_held.size(); i-- > 0; )
+                if (m_held[i] == h) { m_held.erase(m_held.begin() + (ptrdiff_t)i); ++n; }
+        }
+        while (n-- > 0) h->release();
+    }
+
+    std::mutex m_lock;
+    std::vector<FUnknown*> m_held;
+};
+
+// The plugin's editor asking to be resized, and where it finds the run loop.
+//
+// The window around the editor belongs to the UI, which only has an X11 id to
+// hand us; it cannot be resized from here without fighting the toolkit that
+// owns it. So the plugin is told yes, the view is given its new size, and the
+// UI picks the size up from EditorSize the next time it asks.
 class PlugFrame : public IPlugFrame
 {
 public:
-    HWND host = nullptr;
+    RunLoop* runLoop = nullptr;
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override
     {
         QUERY_INTERFACE(iid, obj, FUnknown::iid, IPlugFrame)
         QUERY_INTERFACE(iid, obj, IPlugFrame::iid, IPlugFrame)
+        if (runLoop && FUnknownPrivate::iidEqual(iid, Linux::IRunLoop::iid))
+        {
+            *obj = static_cast<Linux::IRunLoop*>(runLoop);
+            return kResultOk;
+        }
         *obj = nullptr;
         return kNoInterface;
     }
@@ -329,14 +521,6 @@ public:
     tresult PLUGIN_API resizeView(IPlugView* view, ViewRect* rect) override
     {
         if (!view || !rect) return kInvalidArgument;
-        if (host)
-        {
-            RECT want{ 0, 0, rect->getWidth(), rect->getHeight() };
-            AdjustWindowRectEx(&want, (DWORD)GetWindowLongPtrW(host, GWL_STYLE), FALSE,
-                               (DWORD)GetWindowLongPtrW(host, GWL_EXSTYLE));
-            SetWindowPos(host, nullptr, 0, 0, want.right - want.left, want.bottom - want.top,
-                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
         view->onSize(rect);
         return kResultOk;
     }
@@ -367,7 +551,7 @@ public:
     tresult PLUGIN_API getBinary(AttrID, const void*&, uint32&) override { return kResultFalse; }
 };
 
-class Message : public Vst::IMessage
+class Message final : public Vst::IMessage
 {
 public:
     Message() : m_refs(1) {}
@@ -396,14 +580,22 @@ private:
     AttributeList m_attrs;
 };
 
-// What the plugin is given as its host context.
+// What the plugin is given as its host context. It answers for the run loop
+// too, for plugins that want timers before they have an editor.
 class HostApplication : public Vst::IHostApplication
 {
 public:
+    RunLoop* runLoop = nullptr;
+
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override
     {
         QUERY_INTERFACE(iid, obj, FUnknown::iid, Vst::IHostApplication)
         QUERY_INTERFACE(iid, obj, Vst::IHostApplication::iid, Vst::IHostApplication)
+        if (runLoop && FUnknownPrivate::iidEqual(iid, Linux::IRunLoop::iid))
+        {
+            *obj = static_cast<Linux::IRunLoop*>(runLoop);
+            return kResultOk;
+        }
         *obj = nullptr;
         return kNoInterface;
     }
@@ -442,7 +634,13 @@ public:
 class Vst3Instance : public PluginInstance
 {
 public:
-    Vst3Instance() { m_handler.owner = this; }
+    Vst3Instance()
+    {
+        m_handler.owner = this;
+        m_runLoop.owner = this;
+        m_frame.runLoop = &m_runLoop;
+        m_hostApp.runLoop = &m_runLoop;
+    }
     ~Vst3Instance() override { Stop(); ReleaseModule(m_module); }
 
     bool Open(const PluginDesc& desc, std::wstring* err)
@@ -580,6 +778,9 @@ public:
         }
         if (m_processor) { m_processor->release(); m_processor = nullptr; }
         if (m_component) { m_component->terminate(); m_component->release(); m_component = nullptr; }
+        // After terminate, which is where a plugin unregisters what it set up
+        // in initialize; anything it did not is taken away here.
+        m_runLoop.Shutdown();
     }
 
     void Process(float* buf, size_t frames) override
@@ -692,7 +893,8 @@ public:
 
     bool HasEditor() const override { return m_controller != nullptr; }
 
-    bool OpenEditor(HWND parent, int* width, int* height, std::wstring* err) override
+    // `x11Parent` is the X11 window the editor is embedded in.
+    bool OpenEditor(unsigned long x11Parent, int* width, int* height, std::wstring* err) override
     {
         if (!m_controller) { if (err) *err = L"This plugin has no editor."; return false; }
         if (m_view) return true;
@@ -703,17 +905,18 @@ public:
             if (err) *err = L"This plugin has no editor.";
             return false;
         }
-        if (m_view->isPlatformTypeSupported(kPlatformTypeHWND) != kResultTrue)
+        if (m_view->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) != kResultTrue)
         {
             m_view->release();
             m_view = nullptr;
-            if (err) *err = L"This plugin's editor cannot be shown on Windows.";
+            if (err) *err = L"This plugin's editor cannot be shown on X11.";
             return false;
         }
 
-        m_frame.host = parent;
+        // The frame first: attached() is where a Linux editor asks the frame
+        // for the run loop, and it has to be there to be found.
         m_view->setFrame(&m_frame);
-        if (m_view->attached(parent, kPlatformTypeHWND) != kResultOk)
+        if (m_view->attached((void*)(uintptr_t)x11Parent, kPlatformTypeX11EmbedWindowID) != kResultOk)
         {
             m_view->setFrame(nullptr);
             m_view->release();
@@ -738,7 +941,6 @@ public:
         m_view->setFrame(nullptr);
         m_view->release();
         m_view = nullptr;
-        m_frame.host = nullptr;
     }
 
     bool EditorSize(int* width, int* height) override
@@ -827,6 +1029,8 @@ private:
     IPlugView* m_view = nullptr;
     bool m_separateController = false;
 
+    // Declared ahead of the objects that hand it out, so it outlives them.
+    RunLoop m_runLoop;
     HostApplication m_hostApp;
     ComponentHandler m_handler;
     PlugFrame m_frame;
@@ -863,11 +1067,7 @@ std::vector<PluginDesc> ScanVst3Module(const std::wstring& path)
     std::wstring vendor;
     PFactoryInfo fi{};
     if (m->factory->getFactoryInfo(&fi) == kResultOk)
-    {
-        wchar_t wide[PFactoryInfo::kNameSize] = { 0 };
-        MultiByteToWideChar(CP_UTF8, 0, fi.vendor, -1, wide, PFactoryInfo::kNameSize);
-        vendor = wide;
-    }
+        vendor = FromUtf8(std::string(fi.vendor, strnlen(fi.vendor, PFactoryInfo::kNameSize)));
 
     // Instruments and effects share one category in VST3 - both are an "Audio
     // Module Class" - and what separates them is the subcategory string, which
@@ -901,9 +1101,7 @@ std::vector<PluginDesc> ScanVst3Module(const std::wstring& path)
         pd.format = PlugFormat::Vst3;
         pd.path = path;
         pd.uid = HexOfTuid(ci.cid);
-        wchar_t wide[PClassInfo::kNameSize] = { 0 };
-        MultiByteToWideChar(CP_UTF8, 0, ci.name, -1, wide, PClassInfo::kNameSize);
-        pd.name = wide;
+        pd.name = FromUtf8(std::string(ci.name, strnlen(ci.name, PClassInfo::kNameSize)));
         pd.vendor = vendor;
         if (pd.name.empty()) pd.name = pd.uid;
         out.push_back(pd);

@@ -1,10 +1,12 @@
 #include "audio.h"
 
 // Signalsmith Stretch is built with its own warning settings in mind and this
-// project is built with /W3; wrapping the include keeps our warnings ours.
-#pragma warning(push, 0)
+// project is built with -Wall; wrapping the include keeps our warnings ours.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wall"
+#pragma GCC diagnostic ignored "-Wextra"
 #include <signalsmith-stretch.h>
-#pragma warning(pop)
+#pragma GCC diagnostic pop
 
 #include <cmath>
 #include <vector>

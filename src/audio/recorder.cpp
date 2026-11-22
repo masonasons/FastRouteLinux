@@ -2,13 +2,25 @@
 #include "resample.h"
 #include "util.h"
 
-#include <shlwapi.h>
-#include <shlobj.h>
 #include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include <time.h>
+#include <sys/stat.h>
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+
+#include <FLAC/stream_encoder.h>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/error.h>
+#include <libswresample/swresample.h>
+}
 
 // ---------------------------------------------------------------------------
 // Paths and templates
@@ -20,7 +32,7 @@ const wchar_t* RecFormatExt(RecFormat fmt)
     {
     case RecFormat::Flac: return L"flac";
     case RecFormat::Mp3:  return L"mp3";
-    case RecFormat::Aac:  return L"m4a";   // the container the sink writer makes
+    case RecFormat::Aac:  return L"m4a";   // the container the Windows build's sink writer made
     case RecFormat::Ogg:  return L"ogg";
     case RecFormat::Opus: return L"opus";
     default:              return L"wav";
@@ -63,6 +75,11 @@ const wchar_t* RecFormatName(RecFormat fmt)
 // are among the characters taken out, because a piece holding one would be two
 // pieces. Comes back empty when there was nothing usable in it, which is how a
 // caller tells.
+//
+// Linux itself only refuses '/' and NUL, but the rest of the Windows list is
+// taken out too: recordings are copied to memory cards and to Windows
+// machines, and exFAT and NTFS refuse the same characters Windows does. It also
+// means one template makes the same file names on both builds.
 static std::wstring SanitisePiece(const std::wstring& in)
 {
     std::wstring out;
@@ -136,11 +153,12 @@ std::wstring ResolveRecordingPath(const std::wstring& folder,
                                   const std::wstring& blockName,
                                   int blockIndex, int blockCount)
 {
-    SYSTEMTIME t;
-    GetLocalTime(&t);
+    const time_t now = ::time(nullptr);
+    struct tm t{};
+    localtime_r(&now, &t);
 
-    std::wstring date = FormatW(L"%04d-%02d-%02d", t.wYear, t.wMonth, t.wDay);
-    std::wstring time = FormatW(L"%02d-%02d-%02d", t.wHour, t.wMinute, t.wSecond);
+    std::wstring date = FormatW(L"%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+    std::wstring time = FormatW(L"%02d-%02d-%02d", t.tm_hour, t.tm_min, t.tm_sec);
 
     // Padded to the width the session needs rather than to a fixed two, so a
     // session of three blocks is "1. Mic" and not "01. Mic", while one of
@@ -168,8 +186,10 @@ std::wstring ResolveRecordingPath(const std::wstring& folder,
     ReplaceAll(name, L"{datetime}", date + L" " + time);
 
     // The template is a relative path rather than only a name: a slash or a
-    // backslash in it makes a folder, so "{session}\\{block}" writes a folder
-    // per session with a file per block inside it.
+    // backslash in it makes a folder, so "{session}/{block}" writes a folder
+    // per session with a file per block inside it. The backslash is still a
+    // separator because templates come over from the Windows build in the
+    // document, written the Windows way.
     //
     // Worked out in one place, because Ctrl+Shift+O has to open the same
     // folder this is about to write into.
@@ -177,7 +197,7 @@ std::wstring ResolveRecordingPath(const std::wstring& folder,
     const wchar_t* ext = RecFormatExt(fmt);
 
     // A template that ends at a separator names folders and no file, which is
-    // what "{session}\\{block}" comes to for a recorder's own mixed file: that
+    // what "{session}/{block}" comes to for a recorder's own mixed file: that
     // file is of no single block, so {block} is empty. It gets the name an
     // empty template would have given it, which puts the mix in the same
     // folder as the tracks rather than beside it.
@@ -210,23 +230,23 @@ std::wstring ResolveRecordingPath(const std::wstring& folder,
         if (!hasN && n > 1) leaf += FormatW(L" (%d)", n);
 
         dir = base;
-        for (const std::wstring& p : parts) dir += L"\\" + p;
-        path = dir + L"\\" + leaf + L"." + ext;
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) break;
+        while (dir.size() > 1 && dir.back() == L'/') dir.pop_back();
+        for (const std::wstring& p : parts) dir += L"/" + p;
+        path = dir + L"/" + leaf + L"." + ext;
+        if (!FileExists(path)) break;
     }
 
     // After the name has settled, so the folders made are the ones being
     // written into rather than a set from a candidate that collided.
-    const int made = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    if (made != ERROR_SUCCESS && made != ERROR_ALREADY_EXISTS &&
-        made != ERROR_FILE_EXISTS && !DirectoryExists(dir))
+    if (!MakeDirectories(dir))
     {
         // Said here rather than left to the recorder, which can only report
         // that it could not create a file - and a file it cannot create
         // because the folder is not there reads as a fault in the file name
         // rather than in the folder.
-        LogError(FormatW(L"%s could not be created (error %d), so there is "
-                         L"nowhere to record to.", dir.c_str(), made));
+        const int e = errno;
+        LogError(FormatW(L"%s could not be created (%hs), so there is "
+                         L"nowhere to record to.", dir.c_str(), strerror(e)));
     }
     return path;
 }
@@ -235,7 +255,7 @@ std::wstring ResolveRecordingPath(const std::wstring& folder,
 // Writer thread
 //
 // Encoding must never happen on the mixer's thread: the file system and the
-// Media Foundation encoders both block. Audio is queued and a writer thread
+// encoders both block. Audio is queued and a writer thread
 // drains it. The queue is deliberately unbounded - dropping a recording to
 // save a few megabytes of RAM would be the wrong trade.
 // ---------------------------------------------------------------------------
@@ -361,7 +381,7 @@ private:
 // ---------------------------------------------------------------------------
 // WAV
 //
-// Written directly rather than through Media Foundation: it is a header and
+// Written directly rather than through an encoder library: it is a header and
 // a stream of samples, and doing it here means the size fields can be patched
 // on close even if the encoder path is unavailable.
 // ---------------------------------------------------------------------------
@@ -378,9 +398,10 @@ public:
         // bit integer or 32 bit float. Nothing is clamped away here.
         SetFormat(f.inRate, f.rateHz, f.bits);
 
-        if (_wfopen_s(&m_f, path.c_str(), L"wb") != 0 || !m_f)
+        m_f = WFopen(path, "wb");
+        if (!m_f)
         {
-            if (err) *err = L"Could not create " + path;
+            if (err) *err = FormatW(L"Could not create %s (%hs).", path.c_str(), strerror(errno));
             return false;
         }
 
@@ -469,89 +490,58 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// FLAC and MP3, through Media Foundation
+// FLAC, through libFLAC
 //
-// Windows ships both encoders (a FLAC encoder MFT and an MP3 ACM wrapper MFT),
-// so neither format needs a third party library. The sink writer picks the
-// file container from the extension.
+// The Windows build used the FLAC encoder Media Foundation ships. libFLAC is
+// in the build already for the network codec, and it is the reference
+// encoder, so it writes the file here: any rate, at 16 or 24 bit. It also
+// seeks back on close to fill in the STREAMINFO block (the length and the MD5
+// signature), which is why the file is opened for update rather than append.
 // ---------------------------------------------------------------------------
-#include <mfapi.h>
-#include <mfidl.h>
-#include <mfreadwrite.h>
-#include <mferror.h>
-
-class MfRecorder : public RecorderBase
+class FlacRecorder : public RecorderBase
 {
 public:
-    explicit MfRecorder(RecFormat fmt) : m_fmt(fmt) {}
-    ~MfRecorder() override { Stop(); }
+    ~FlacRecorder() override { Stop(); }
 
     bool Start(const std::wstring& path, const RecordFormat& f,
                std::wstring* err) override
     {
         m_path = path;
-        // Only FLAC has a sample width to choose. MP3 and AAC spend a bitrate
-        // instead, and their input is 16 bit whatever the block asked for.
-        const int bits = (m_fmt == RecFormat::Flac && f.bits == 24) ? 24 : 16;
-        SetFormat(f.inRate, f.rateHz, bits);
-        const int rate = m_rate;
-        const int kbps = f.kbps;
+        SetFormat(f.inRate, f.rateHz, f.bits == 24 ? 24 : 16);
 
-        HRESULT hr = MFStartup(MF_VERSION);
-        if (FAILED(hr)) { Fail(err, L"Media Foundation could not start", hr); return false; }
-        m_mfUp = true;
-
-        const GUID sub = (m_fmt == RecFormat::Flac) ? MFAudioFormat_FLAC
-                       : (m_fmt == RecFormat::Aac)  ? MFAudioFormat_AAC
-                                                    : MFAudioFormat_MP3;
-        IMFMediaType* out = PickOutputType(sub, rate, bits, kbps);
-        if (!out)
+        if (!FLAC__format_sample_rate_is_valid((unsigned)m_rate))
         {
-            // Worth naming the rates it does take, because the list differs
-            // by format and by Windows release - a fixed sentence here was
-            // guessing, and told anyone at 96 kHz to go and change their
-            // output device when the recorder can simply be set to 48.
-            std::wstring rates;
-            for (int r : RecFormatRates(m_fmt))
-                rates += (rates.empty() ? L"" : L", ") + FormatW(L"%d", r);
-            if (err) *err = FormatW(
-                L"Windows has no %s encoder here that accepts %d Hz stereo at "
-                L"%d bit. Set this block's sample rate to one of these: %s.",
-                RecFormatName(m_fmt), rate, bits,
-                rates.empty() ? L"none at all" : rates.c_str());
+            if (err) *err = FormatW(L"FLAC cannot be written at %d Hz.", m_rate);
             return false;
         }
 
-        hr = MFCreateSinkWriterFromURL(path.c_str(), nullptr, nullptr, &m_writer);
-        if (FAILED(hr)) { out->Release(); Fail(err, L"Could not create " + path, hr); return false; }
+        m_enc = FLAC__stream_encoder_new();
+        if (!m_enc) { if (err) *err = L"The FLAC encoder could not be created."; return false; }
+        FLAC__stream_encoder_set_channels(m_enc, (unsigned)kChannels);
+        FLAC__stream_encoder_set_bits_per_sample(m_enc, (unsigned)m_bits);
+        FLAC__stream_encoder_set_sample_rate(m_enc, (unsigned)m_rate);
+        // libFLAC's own default, and the flac tool's: nearly all of the
+        // compression for a small part of the work.
+        FLAC__stream_encoder_set_compression_level(m_enc, 5);
 
-        hr = m_writer->AddStream(out, &m_stream);
-        out->Release();
-        if (FAILED(hr)) { Fail(err, L"The encoder rejected the output format", hr); return false; }
-
-        IMFMediaType* in = nullptr;
-        const UINT32 align = (UINT32)(kChannels * (bits / 8));
-        if (SUCCEEDED(MFCreateMediaType(&in)) && in)
+        FILE* fp = WFopen(path, "w+b");
+        if (!fp)
         {
-            in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-            in->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-            in->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, (UINT32)bits);
-            in->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, (UINT32)rate);
-            in->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kChannels);
-            in->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, align);
-            in->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT32)rate * align);
-            in->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
-            hr = m_writer->SetInputMediaType(m_stream, in, nullptr);
-            in->Release();
-        }
-        if (FAILED(hr))
-        {
-            Fail(err, FormatW(L"The encoder rejected %d bit PCM input", bits), hr);
+            if (err) *err = FormatW(L"Could not create %s (%hs).", path.c_str(), strerror(errno));
             return false;
         }
-
-        hr = m_writer->BeginWriting();
-        if (FAILED(hr)) { Fail(err, L"The encoder could not start", hr); return false; }
+        // The encoder owns the file from here, and closes it when it finishes.
+        const FLAC__StreamEncoderInitStatus st =
+            FLAC__stream_encoder_init_FILE(m_enc, fp, nullptr, nullptr);
+        if (st != FLAC__STREAM_ENCODER_INIT_STATUS_OK)
+        {
+            if (err) *err = FormatW(L"The FLAC encoder would not start (%hs).",
+                                    FLAC__StreamEncoderInitStatusString[st]);
+            fclose(fp);
+            FLAC__stream_encoder_delete(m_enc);
+            m_enc = nullptr;
+            return false;
+        }
 
         RunWriter();
         return true;
@@ -560,171 +550,367 @@ public:
 protected:
     void Encode(const float* buf, size_t frames) override
     {
-        if (!m_writer || frames == 0) return;
-        const void* src = nullptr;
-        DWORD bytes = 0;
-        if (m_bits == 24)
+        if (!m_enc || frames == 0) return;
+        const float scale = (m_bits == 24) ? 8388607.0f : 32767.0f;
+        m_int.resize(frames * kChannels);
+        for (size_t i = 0; i < m_int.size(); ++i)
         {
-            ToPcm24(buf, frames, m_raw);
-            src = m_raw.data();
-            bytes = (DWORD)m_raw.size();
+            float v = buf[i];
+            if (v > 1.0f) v = 1.0f;
+            else if (v < -1.0f) v = -1.0f;
+            m_int[i] = (FLAC__int32)lrintf(v * scale);
         }
-        else
-        {
-            ToPcm16(buf, frames, m_pcm);
-            src = m_pcm.data();
-            bytes = (DWORD)(m_pcm.size() * sizeof(short));
-        }
-
-        IMFMediaBuffer* mb = nullptr;
-        if (FAILED(MFCreateMemoryBuffer(bytes, &mb)) || !mb) return;
-
-        BYTE* p = nullptr;
-        DWORD maxLen = 0;
-        if (SUCCEEDED(mb->Lock(&p, &maxLen, nullptr)))
-        {
-            memcpy(p, src, bytes);
-            mb->Unlock();
-            mb->SetCurrentLength(bytes);
-
-            IMFSample* smp = nullptr;
-            if (SUCCEEDED(MFCreateSample(&smp)) && smp)
-            {
-                smp->AddBuffer(mb);
-                smp->SetSampleTime(m_time);
-                LONGLONG dur = (LONGLONG)frames * 10000000 / m_rate;
-                smp->SetSampleDuration(dur);
-                m_time += dur;
-                m_writer->WriteSample(m_stream, smp);
-                smp->Release();
-            }
-        }
-        mb->Release();
+        FLAC__stream_encoder_process_interleaved(m_enc, m_int.data(), (unsigned)frames);
     }
 
     void Close() override
     {
-        if (m_writer)
-        {
-            m_writer->Finalize();
-            m_writer->Release();
-            m_writer = nullptr;
-        }
-        if (m_mfUp) { MFShutdown(); m_mfUp = false; }
+        if (!m_enc) return;
+        FLAC__stream_encoder_finish(m_enc);
+        FLAC__stream_encoder_delete(m_enc);
+        m_enc = nullptr;
     }
 
 private:
-    void Fail(std::wstring* err, const std::wstring& what, HRESULT hr)
+    FLAC__StreamEncoder* m_enc = nullptr;
+    std::vector<FLAC__int32> m_int;
+};
+
+// ---------------------------------------------------------------------------
+// MP3 and AAC, through FFmpeg
+//
+// Media Foundation's place on Windows. MP3 is LAME (FFmpeg's "libmp3lame")
+// in a plain .mp3 file; AAC is in an .m4a file, as the Windows sink writer
+// made it, encoded by the Fraunhofer encoder when this FFmpeg has it and by
+// FFmpeg's own otherwise. Which encoders a distribution's FFmpeg carries is
+// its own business, so everything below asks rather than assumes.
+// ---------------------------------------------------------------------------
+
+static std::wstring AvErrText(int code)
+{
+    char buf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
+    av_strerror(code, buf, sizeof(buf));
+    return FromUtf8(buf);
+}
+
+// The encoder for a format, best first, or nullptr when this FFmpeg has none.
+static const AVCodec* FfEncoderFor(RecFormat fmt)
+{
+    if (fmt == RecFormat::Mp3)
     {
-        if (err) *err = what + L" (" + HrText(hr) + L").";
+        if (const AVCodec* c = avcodec_find_encoder_by_name("libmp3lame")) return c;
+        return avcodec_find_encoder(AV_CODEC_ID_MP3);
+    }
+    if (fmt == RecFormat::Aac)
+    {
+        if (const AVCodec* c = avcodec_find_encoder_by_name("libfdk_aac")) return c;
+        return avcodec_find_encoder(AV_CODEC_ID_AAC);
+    }
+    return nullptr;
+}
+
+// "ipod" is the muxer FFmpeg itself picks for .m4a: an MP4 file branded as
+// audio, which is what anything that plays an .m4a expects.
+static const char* FfMuxerFor(RecFormat fmt)
+{
+    return fmt == RecFormat::Mp3 ? "mp3" : "ipod";
+}
+
+// What the encoder lists for one kind of setting. avcodec_get_supported_config
+// is the FFmpeg 7.1 replacement for reading the codec's tables directly.
+static std::vector<int> FfEncoderRates(const AVCodec* c)
+{
+    std::vector<int> out;
+    if (!c) return out;
+    const int* rates = nullptr;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+    const void* cfg = nullptr;
+    int n = 0;
+    if (avcodec_get_supported_config(nullptr, c, AV_CODEC_CONFIG_SAMPLE_RATE, 0,
+                                     &cfg, &n) >= 0 && cfg)
+    {
+        rates = static_cast<const int*>(cfg);
+        for (int i = 0; i < n; ++i) out.push_back(rates[i]);
+    }
+#else
+    rates = c->supported_samplerates;
+    for (; rates && *rates; ++rates) out.push_back(*rates);
+#endif
+    return out;
+}
+
+static std::vector<AVSampleFormat> FfEncoderSampleFormats(const AVCodec* c)
+{
+    std::vector<AVSampleFormat> out;
+    if (!c) return out;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+    const void* cfg = nullptr;
+    int n = 0;
+    if (avcodec_get_supported_config(nullptr, c, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0,
+                                     &cfg, &n) >= 0 && cfg)
+    {
+        const AVSampleFormat* f = static_cast<const AVSampleFormat*>(cfg);
+        for (int i = 0; i < n; ++i) out.push_back(f[i]);
+    }
+#else
+    for (const AVSampleFormat* f = c->sample_fmts; f && *f != AV_SAMPLE_FMT_NONE; ++f)
+        out.push_back(*f);
+#endif
+    return out;
+}
+
+// Float if the encoder takes it, since that is what the bus holds; otherwise
+// the widest integer it offers. Anything at all beats nothing.
+static AVSampleFormat FfPickSampleFormat(const AVCodec* c)
+{
+    const std::vector<AVSampleFormat> fmts = FfEncoderSampleFormats(c);
+    if (fmts.empty()) return AV_SAMPLE_FMT_FLTP;     // no list: takes anything
+    static const AVSampleFormat pref[] = {
+        AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_S32P,
+        AV_SAMPLE_FMT_S32, AV_SAMPLE_FMT_S16P, AV_SAMPLE_FMT_S16 };
+    for (AVSampleFormat p : pref)
+        if (std::find(fmts.begin(), fmts.end(), p) != fmts.end()) return p;
+    return fmts.front();
+}
+
+// An encoder context set up for stereo at this rate and bitrate, opened, or
+// nullptr with `err` set. Shared by the recorder and by the probe the bitrate
+// list uses, so the list offers exactly what the recorder will then accept.
+static AVCodecContext* FfOpenEncoder(const AVCodec* c, int rate, int kbps,
+                                     bool globalHeader, std::wstring* err)
+{
+    AVCodecContext* ctx = avcodec_alloc_context3(c);
+    if (!ctx) { if (err) *err = L"The encoder could not be created."; return nullptr; }
+    ctx->sample_rate = rate;
+    ctx->sample_fmt = FfPickSampleFormat(c);
+    const AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+    av_channel_layout_copy(&ctx->ch_layout, &stereo);
+    ctx->bit_rate = (int64_t)kbps * 1000;
+    ctx->time_base = AVRational{ 1, rate };
+    if (globalHeader) ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+
+    const int rc = avcodec_open2(ctx, c, nullptr);
+    if (rc < 0)
+    {
+        if (err) *err = AvErrText(rc);
+        avcodec_free_context(&ctx);
+        return nullptr;
+    }
+    return ctx;
+}
+
+class FfRecorder : public RecorderBase
+{
+public:
+    explicit FfRecorder(RecFormat fmt) : m_fmt(fmt) {}
+    ~FfRecorder() override { Stop(); Close(); }   // Close also tidies a failed Start
+
+    bool Start(const std::wstring& path, const RecordFormat& f,
+               std::wstring* err) override
+    {
+        m_path = path;
+        // MP3 and AAC spend a bitrate rather than a sample width, so the depth
+        // asked for means nothing here.
+        SetFormat(f.inRate, f.rateHz, 16);
+        const int rate = m_rate;
+
+        const AVCodec* codec = FfEncoderFor(m_fmt);
+        if (!codec)
+        {
+            if (err) *err = FormatW(L"This system's FFmpeg has no %s encoder.",
+                                    RecFormatShortName(m_fmt));
+            return false;
+        }
+
+        const std::vector<int> ok = FfEncoderRates(codec);
+        if (!ok.empty() && std::find(ok.begin(), ok.end(), rate) == ok.end())
+        {
+            // Worth naming the rates it does take, because the list differs by
+            // format - a fixed sentence here would be guessing, and would tell
+            // anyone at 96 kHz to go and change their output device when the
+            // recorder can simply be set to 48.
+            std::wstring rates;
+            for (int r : RecFormatRates(m_fmt))
+                rates += (rates.empty() ? L"" : L", ") + FormatW(L"%d", r);
+            if (err) *err = FormatW(
+                L"The %s encoder does not accept %d Hz. Set this block's sample "
+                L"rate to one of these: %s.", RecFormatShortName(m_fmt), rate,
+                rates.empty() ? L"none at all" : rates.c_str());
+            return false;
+        }
+
+        const std::string utf8 = ToUtf8(path);
+        int rc = avformat_alloc_output_context2(&m_oc, nullptr, FfMuxerFor(m_fmt),
+                                                utf8.c_str());
+        if (rc < 0 || !m_oc)
+        {
+            if (err) *err = FormatW(L"FFmpeg cannot write %s files (%s).",
+                                    RecFormatShortName(m_fmt), AvErrText(rc).c_str());
+            return false;
+        }
+
+        std::wstring why;
+        m_ctx = FfOpenEncoder(codec, rate, f.kbps,
+                              (m_oc->oformat->flags & AVFMT_GLOBALHEADER) != 0, &why);
+        if (!m_ctx)
+        {
+            if (err) *err = FormatW(L"The %s encoder would not start at %d Hz, %d kbps (%s).",
+                                    RecFormatShortName(m_fmt), rate, f.kbps, why.c_str());
+            return false;
+        }
+
+        m_st = avformat_new_stream(m_oc, nullptr);
+        if (!m_st) { if (err) *err = L"The output stream could not be created."; return false; }
+        avcodec_parameters_from_context(m_st->codecpar, m_ctx);
+        m_st->time_base = m_ctx->time_base;
+
+        // "file:" so that a colon in the path cannot be read as a protocol.
+        rc = avio_open(&m_oc->pb, ("file:" + utf8).c_str(), AVIO_FLAG_WRITE);
+        if (rc < 0)
+        {
+            if (err) *err = FormatW(L"Could not create %s (%s).", path.c_str(),
+                                    AvErrText(rc).c_str());
+            return false;
+        }
+        rc = avformat_write_header(m_oc, nullptr);
+        if (rc < 0)
+        {
+            if (err) *err = FormatW(L"The %s file could not be started (%s).",
+                                    RecFormatShortName(m_fmt), AvErrText(rc).c_str());
+            return false;
+        }
+        m_headerWritten = true;
+
+        // Only the sample layout changes here; the rate was settled before
+        // the audio got this far.
+        const AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+        rc = swr_alloc_set_opts2(&m_swr, &stereo, m_ctx->sample_fmt, rate,
+                                 &stereo, AV_SAMPLE_FMT_FLT, rate, 0, nullptr);
+        if (rc < 0 || !m_swr || swr_init(m_swr) < 0)
+        {
+            if (err) *err = L"The sample converter could not be set up.";
+            return false;
+        }
+
+        // A frame of exactly this many samples is what the encoder wants,
+        // except for the last. Zero means it takes any size.
+        m_frameSize = m_ctx->frame_size > 0 ? m_ctx->frame_size : 1024;
+        m_frame = av_frame_alloc();
+        m_pkt = av_packet_alloc();
+        if (!m_frame || !m_pkt) { if (err) *err = L"Out of memory."; return false; }
+
+        RunWriter();
+        return true;
     }
 
-    // Picks the encoder output type matching our rate, depth and channel
-    // count. For FLAC the bit depth has to match the input type exactly, and
-    // for MP3 we take whichever advertised bitrate is closest to the one
-    // asked for.
-    static IMFMediaType* PickOutputType(const GUID& sub, int rate, int bits, int kbps)
+protected:
+    void Encode(const float* buf, size_t frames) override
     {
-        IMFCollection* col = nullptr;
-        if (FAILED(MFTranscodeGetAudioOutputAvailableTypes(sub, MFT_ENUM_FLAG_ALL,
-                                                           nullptr, &col)) || !col)
-            return nullptr;
+        if (!m_ctx || frames == 0) return;
+        m_pending.insert(m_pending.end(), buf, buf + frames * kChannels);
 
-        DWORD count = 0;
-        col->GetElementCount(&count);
-
-        const UINT32 wantBytes = (UINT32)(kbps * 1000 / 8);
-        IMFMediaType* best = nullptr;
-        UINT32 bestDelta = 0xFFFFFFFF;
-
-        for (DWORD i = 0; i < count; ++i)
+        size_t at = 0;
+        while (m_pending.size() - at >= (size_t)m_frameSize * kChannels)
         {
-            IUnknown* unk = nullptr;
-            if (FAILED(col->GetElement(i, &unk)) || !unk) continue;
-
-            IMFMediaType* t = nullptr;
-            if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&t))) && t)
-            {
-                UINT32 sr = 0, ch = 0, typeBits = 0, bps = 0;
-                t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
-                t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-                t->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &typeBits);
-                t->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &bps);
-
-                // A type reporting no depth at all is a lossy one, where the
-                // field means nothing, so those are taken as they come.
-                bool ok = (sr == (UINT32)rate) && (ch == (UINT32)kChannels) &&
-                          (typeBits == 0 || typeBits == (UINT32)bits);
-                if (ok)
-                {
-                    UINT32 d = (bps > wantBytes) ? bps - wantBytes : wantBytes - bps;
-                    if (d < bestDelta)
-                    {
-                        bestDelta = d;
-                        if (best) best->Release();
-                        best = t;
-                        best->AddRef();
-                    }
-                }
-                t->Release();
-            }
-            unk->Release();
+            SendFrame(m_pending.data() + at, m_frameSize);
+            at += (size_t)m_frameSize * kChannels;
         }
-        col->Release();
-        return best;
+        if (at) m_pending.erase(m_pending.begin(), m_pending.begin() + at);
+    }
+
+    void Close() override
+    {
+        if (m_ctx && m_headerWritten)
+        {
+            // The last partial frame. An encoder that cannot take a short one
+            // gets it padded with silence, which is a few milliseconds at most.
+            if (!m_pending.empty())
+            {
+                size_t frames = m_pending.size() / kChannels;
+                if (!(m_ctx->codec->capabilities & AV_CODEC_CAP_SMALL_LAST_FRAME))
+                {
+                    m_pending.resize((size_t)m_frameSize * kChannels, 0.0f);
+                    frames = (size_t)m_frameSize;
+                }
+                SendFrame(m_pending.data(), (int)frames);
+                m_pending.clear();
+            }
+            avcodec_send_frame(m_ctx, nullptr);
+            Drain();
+            av_write_trailer(m_oc);
+        }
+        if (m_oc && m_oc->pb) avio_closep(&m_oc->pb);
+        if (m_oc) { avformat_free_context(m_oc); m_oc = nullptr; }
+        if (m_ctx) avcodec_free_context(&m_ctx);
+        if (m_swr) swr_free(&m_swr);
+        if (m_frame) av_frame_free(&m_frame);
+        if (m_pkt) av_packet_free(&m_pkt);
+        m_headerWritten = false;
+    }
+
+private:
+    void SendFrame(const float* src, int frames)
+    {
+        av_frame_unref(m_frame);
+        m_frame->nb_samples = frames;
+        m_frame->format = m_ctx->sample_fmt;
+        m_frame->sample_rate = m_ctx->sample_rate;
+        av_channel_layout_copy(&m_frame->ch_layout, &m_ctx->ch_layout);
+        if (av_frame_get_buffer(m_frame, 0) < 0) return;
+
+        const uint8_t* in[1] = { reinterpret_cast<const uint8_t*>(src) };
+        if (swr_convert(m_swr, m_frame->data, frames, in, frames) < 0) return;
+
+        m_frame->pts = m_pts;
+        m_pts += frames;
+        if (avcodec_send_frame(m_ctx, m_frame) >= 0) Drain();
+    }
+
+    void Drain()
+    {
+        while (avcodec_receive_packet(m_ctx, m_pkt) >= 0)
+        {
+            av_packet_rescale_ts(m_pkt, m_ctx->time_base, m_st->time_base);
+            m_pkt->stream_index = m_st->index;
+            av_interleaved_write_frame(m_oc, m_pkt);   // takes the packet's data
+        }
     }
 
     RecFormat m_fmt;
-    IMFSinkWriter* m_writer = nullptr;
-    DWORD m_stream = 0;
-    LONGLONG m_time = 0;
-    bool m_mfUp = false;
-    std::vector<short> m_pcm;
-    std::vector<unsigned char> m_raw;
+    AVFormatContext* m_oc = nullptr;
+    AVCodecContext* m_ctx = nullptr;
+    AVStream* m_st = nullptr;
+    SwrContext* m_swr = nullptr;
+    AVFrame* m_frame = nullptr;
+    AVPacket* m_pkt = nullptr;
+    int m_frameSize = 1024;
+    int64_t m_pts = 0;
+    bool m_headerWritten = false;
+    std::vector<float> m_pending;
 };
 
-// Media Foundation is delay loaded, so nothing here touches it until this
-// says the DLLs are there. Windows N and KN editions ship without them until
-// the Media Feature Pack is installed, and a delay loaded import that cannot
-// be resolved raises rather than returning an error.
+// What the Windows build asked before touching Media Foundation, which was
+// delay loaded and missing from the N editions. FFmpeg is linked here like
+// any other library, so there is nothing to ask.
 bool MediaFoundationAvailable()
 {
-    static bool ok = LoadLibraryW(L"mfplat.dll") != nullptr &&
-                     LoadLibraryW(L"mfreadwrite.dll") != nullptr &&
-                     LoadLibraryW(L"mf.dll") != nullptr;
-    return ok;
+    return true;
 }
 
-// Whether Windows here can encode a format at all. Probed once: enumerating
-// the encoder MFTs is not free, and the answer cannot change while we run.
+// Whether this machine can encode a format at all. FLAC, WAV, Ogg Vorbis and
+// Opus are written by libraries built into FastRoute, so they always can; MP3
+// and AAC need an encoder and a muxer from the system's FFmpeg, which a
+// distribution may have built without. Asked once, since it cannot change
+// while we run.
 bool RecFormatAvailable(RecFormat fmt)
 {
-    // Written here rather than by Windows, so these work everywhere.
-    if (fmt == RecFormat::Wav || fmt == RecFormat::Ogg || fmt == RecFormat::Opus)
-        return true;
-    if (!MediaFoundationAvailable()) return false;
+    if (fmt != RecFormat::Mp3 && fmt != RecFormat::Aac) return true;
 
-    static int cached[kRecFormatCount] = { 1, -1, -1, -1, 1, 1 };
-    int idx = (int)fmt;
+    static int cached[kRecFormatCount] = { 1, 1, -1, -1, 1, 1 };
+    const int idx = (int)fmt;
     if (cached[idx] >= 0) return cached[idx] != 0;
-
-    bool ok = false;
-    if (SUCCEEDED(MFStartup(MF_VERSION)))
-    {
-        const GUID sub = (fmt == RecFormat::Flac) ? MFAudioFormat_FLAC
-                       : (fmt == RecFormat::Aac)  ? MFAudioFormat_AAC
-                                                  : MFAudioFormat_MP3;
-        IMFCollection* col = nullptr;
-        if (SUCCEEDED(MFTranscodeGetAudioOutputAvailableTypes(sub, MFT_ENUM_FLAG_ALL,
-                                                              nullptr, &col)) && col)
-        {
-            DWORD count = 0;
-            col->GetElementCount(&count);
-            ok = count > 0;
-            col->Release();
-        }
-        MFShutdown();
-    }
+    const bool ok = FfEncoderFor(fmt) != nullptr &&
+                    av_guess_format(FfMuxerFor(fmt), nullptr, nullptr) != nullptr;
     cached[idx] = ok ? 1 : 0;
     return ok;
 }
@@ -734,59 +920,18 @@ std::unique_ptr<Recorder> MakeRecorder(RecFormat fmt)
     if (fmt == RecFormat::Wav)  return std::unique_ptr<Recorder>(new WavRecorder());
     if (fmt == RecFormat::Ogg)  return MakeVorbisRecorder();
     if (fmt == RecFormat::Opus) return MakeOpusRecorder();
-    return std::unique_ptr<Recorder>(new MfRecorder(fmt));
+    if (fmt == RecFormat::Flac) return std::unique_ptr<Recorder>(new FlacRecorder());
+    return std::unique_ptr<Recorder>(new FfRecorder(fmt));
 }
 
 // ---------------------------------------------------------------------------
 // What each format can be written as
 //
 // Not a table of what the formats support in the abstract: a table of what
-// this machine can actually do, because for FLAC, MP3 and AAC the encoder is
-// Windows' own and its list differs by release. Asked once, since it cannot
-// change while we run.
+// this machine can actually do, because for MP3 and AAC the encoder is the
+// system FFmpeg's and its list depends on which encoder that is. Asked once,
+// since it cannot change while we run.
 // ---------------------------------------------------------------------------
-
-// The rates the encoder for `sub` advertises for stereo, ascending.
-static std::vector<int> MfRatesFor(const GUID& sub, int* widestDepth)
-{
-    std::vector<int> out;
-    if (widestDepth) *widestDepth = 16;
-    if (!MediaFoundationAvailable()) return out;
-    if (FAILED(MFStartup(MF_VERSION))) return out;
-
-    IMFCollection* col = nullptr;
-    if (SUCCEEDED(MFTranscodeGetAudioOutputAvailableTypes(sub, MFT_ENUM_FLAG_ALL,
-                                                          nullptr, &col)) && col)
-    {
-        DWORD count = 0;
-        col->GetElementCount(&count);
-        for (DWORD i = 0; i < count; ++i)
-        {
-            IUnknown* unk = nullptr;
-            if (FAILED(col->GetElement(i, &unk)) || !unk) continue;
-            IMFMediaType* t = nullptr;
-            if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&t))) && t)
-            {
-                UINT32 sr = 0, ch = 0, bits = 0;
-                t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
-                t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-                t->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
-                if (ch == (UINT32)kChannels && sr > 0)
-                {
-                    if (std::find(out.begin(), out.end(), (int)sr) == out.end())
-                        out.push_back((int)sr);
-                    if (widestDepth && bits == 24) *widestDepth = 24;
-                }
-                t->Release();
-            }
-            unk->Release();
-        }
-        col->Release();
-    }
-    MFShutdown();
-    std::sort(out.begin(), out.end());
-    return out;
-}
 
 // Opus is a 48 kHz format: the encoder accepts other rates and resamples to
 // 48 kHz regardless, and the original rate survives only as a number in the
@@ -803,10 +948,38 @@ const int kRecBitrateCount = (int)(sizeof(kRecBitrates) / sizeof(kRecBitrates[0]
 static const int kCandidateRates[] = { 8000, 11025, 16000, 22050, 24000, 32000,
                                        44100, 48000, 88200, 96000, 176400, 192000 };
 
+// Whether the MP3 or AAC encoder opens at this rate and bitrate. Remembered,
+// because the dialog asks again every time a rate is chosen.
+static bool FfAccepts(RecFormat fmt, int rate, int kbps)
+{
+    static std::mutex lock;
+    static std::vector<std::pair<long long, bool>> seen;
+    const long long key = ((long long)fmt << 40) | ((long long)rate << 12) | kbps;
+
+    std::lock_guard<std::mutex> g(lock);
+    for (const auto& s : seen)
+        if (s.first == key) return s.second;
+
+    bool ok = false;
+    const std::vector<int>& rates = RecFormatRates(fmt);
+    if (const AVCodec* c = FfEncoderFor(fmt))
+    {
+        if (rates.empty() || std::find(rates.begin(), rates.end(), rate) != rates.end())
+        {
+            AVCodecContext* ctx = FfOpenEncoder(c, rate, kbps, true, nullptr);
+            ok = ctx != nullptr;
+            if (ctx) avcodec_free_context(&ctx);
+        }
+    }
+    seen.push_back(std::make_pair(key, ok));
+    return ok;
+}
+
 const std::vector<int>& RecFormatRates(RecFormat fmt)
 {
     // Written once each, on first ask. Empty stands for "any rate at all",
-    // which is true of the two formats FastRoute writes itself.
+    // which is true of WAV, written here, and of FLAC, which libFLAC writes at
+    // any rate a block can be set to.
     static std::vector<int> cache[kRecFormatCount];
     static bool done[kRecFormatCount] = { false };
 
@@ -815,15 +988,20 @@ const std::vector<int>& RecFormatRates(RecFormat fmt)
     {
         switch ((RecFormat)idx)
         {
-        case RecFormat::Flac:
-            cache[idx] = MfRatesFor(MFAudioFormat_FLAC, nullptr);
-            break;
         case RecFormat::Mp3:
-            cache[idx] = MfRatesFor(MFAudioFormat_MP3, nullptr);
-            break;
         case RecFormat::Aac:
-            cache[idx] = MfRatesFor(MFAudioFormat_AAC, nullptr);
+        {
+            // The encoder's own list, kept to the rates a block can be set to:
+            // FFmpeg's AAC encoder also lists 7350 and 64000, which nobody
+            // records at and which would only lengthen the list to arrow
+            // through. An encoder with no list at all takes any rate.
+            const AVCodec* c = FfEncoderFor((RecFormat)idx);
+            const std::vector<int> ok = FfEncoderRates(c);
+            for (int r : kCandidateRates)
+                if (c && (ok.empty() || std::find(ok.begin(), ok.end(), r) != ok.end()))
+                    cache[idx].push_back(r);
             break;
+        }
         case RecFormat::Opus:
             cache[idx] = { kOpusFileRate };
             break;
@@ -850,23 +1028,13 @@ const std::vector<int>& RecFormatRates(RecFormat fmt)
 const std::vector<int>& RecFormatDepths(RecFormat fmt)
 {
     static std::vector<int> wav = { 16, 24, 32 };
-    static std::vector<int> flac;
-    static bool flacDone = false;
+    // libFLAC writes 32 bit integer too, but little reads it yet, and the bus
+    // has nothing past 24 bits of integer precision to put in it anyway.
+    static std::vector<int> flac = { 16, 24 };
     static std::vector<int> none;
 
     if (fmt == RecFormat::Wav) return wav;
-    if (fmt == RecFormat::Flac)
-    {
-        if (!flacDone)
-        {
-            int widest = 16;
-            MfRatesFor(MFAudioFormat_FLAC, &widest);
-            flac.push_back(16);
-            if (widest >= 24) flac.push_back(24);
-            flacDone = true;
-        }
-        return flac;
-    }
+    if (fmt == RecFormat::Flac) return flac;
     return none;                       // the lossy formats have no depth
 }
 
@@ -877,11 +1045,16 @@ std::vector<int> RecFormatBitrates(RecFormat fmt, int rateHz)
 
     for (int i = 0; i < kRecBitrateCount; ++i)
     {
-        // Only Vorbis ties the two together. Opus takes anything in this
-        // range, and MP3 and AAC take the nearest their encoder advertises
-        // rather than refusing, so for those the rate does not narrow it.
+        // Vorbis ties the two together, and libvorbis says so. Opus takes
+        // anything in this range.
         if (fmt == RecFormat::Ogg && rateHz > 0 &&
             !VorbisAccepts(rateHz, kRecBitrates[i]))
+            continue;
+        // MP3 and AAC mostly take the nearest their encoder can do rather than
+        // refusing, but whether a given encoder refuses is its own affair, so
+        // the encoder is asked: opened at this pair and closed again.
+        if ((fmt == RecFormat::Mp3 || fmt == RecFormat::Aac) && rateHz > 0 &&
+            !FfAccepts(fmt, rateHz, kRecBitrates[i]))
             continue;
         out.push_back(kRecBitrates[i]);
     }
@@ -1024,8 +1197,8 @@ bool RecordSink::Start(const RecordSettings& s, int rate, std::wstring* err)
     m_running = true;
 
     // The first file is opened on the sink thread like every later one, so
-    // that every Media Foundation call for this recording happens on the one
-    // thread. Start() waits for the answer so it can still be reported.
+    // that every encoder call for this recording happens on the one thread.
+    // Start() waits for the answer so it can still be reported.
     m_thread = std::thread([this] { Worker(); });
 
     std::unique_lock<std::mutex> g(m_openLock);
@@ -1079,10 +1252,6 @@ std::wstring RecordSink::Path()
 
 void RecordSink::Worker()
 {
-    // Media Foundation's sink writer wants COM up on the calling thread, and
-    // this thread is the only one that ever touches it.
-    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
     std::wstring err;
     bool ok = Open(&err);
     {
@@ -1114,8 +1283,6 @@ void RecordSink::Worker()
             Emit(m_acc.data(), m_acc.size() / kChannels);
         CloseFile();
     }
-
-    if (SUCCEEDED(hrCom)) CoUninitialize();
 }
 
 bool RecordSink::Open(std::wstring* err)
@@ -1125,9 +1292,10 @@ bool RecordSink::Open(std::wstring* err)
     if (!RecFormatAvailable(s.fmt))
     {
         if (err) *err = FormatW(
-            L"%s cannot encode %s, so this block cannot record in that format. "
-            L"Choose WAV, Ogg Vorbis or Opus, which FastRoute writes itself.",
-            WindowsVersionText().c_str(), RecFormatName(s.fmt));
+            L"This system's FFmpeg has no encoder for %s, so this block cannot "
+            L"record in that format. Choose WAV, FLAC, Ogg Vorbis or Opus, which "
+            L"FastRoute writes itself, or install an FFmpeg build that has one.",
+            RecFormatName(s.fmt));
         return false;
     }
 
@@ -1278,10 +1446,9 @@ unsigned long long RecordSink::CurrentBytes(const RecordSettings& s)
     }
     else
     {
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (m_file && GetFileAttributesExW(m_file->Path().c_str(),
-                                           GetFileExInfoStandard, &fad))
-            bytes = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        struct stat st{};
+        if (m_file && stat(ToUtf8(m_file->Path()).c_str(), &st) == 0)
+            bytes = (unsigned long long)st.st_size;
     }
     // Published for the status line as a side effect of working it out, so
     // nothing has to hit the file system twice for the same number.

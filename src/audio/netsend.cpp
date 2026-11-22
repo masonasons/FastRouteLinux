@@ -382,7 +382,7 @@ private:
             for (Asker& a : m_askers_list)
                 if (a.addr == from && a.port == fromPort)
                 {
-                    a.lastSeen = GetTickCount64();
+                    a.lastSeen = TickMs();
                     known = true;
                     break;
                 }
@@ -391,7 +391,7 @@ private:
                 Asker a;
                 a.addr = from;
                 a.port = fromPort;
-                a.lastSeen = GetTickCount64();
+                a.lastSeen = TickMs();
                 m_askers_list.push_back(a);
             }
 
@@ -401,7 +401,7 @@ private:
             if (ask.wantBeacon) SendBeaconTo(from, fromPort);
         }
 
-        const unsigned long long now = GetTickCount64();
+        const unsigned long long now = TickMs();
         for (size_t i = m_askers_list.size(); i > 0; --i)
         {
             const Asker& a = m_askers_list[i - 1];
@@ -422,7 +422,7 @@ private:
 
     void Run()
     {
-        const unsigned long long started = GetTickCount64();
+        const unsigned long long started = TickMs();
         unsigned long long lastBeacon = 0;
         std::vector<float> chunk;
 
@@ -434,7 +434,7 @@ private:
                                 [this] { return !m_queue.empty() || !m_running.load(); });
                 chunk.assign(m_queue.begin(), m_queue.end());
                 m_queue.clear();
-                m_elapsedMs = GetTickCount64() - started;
+                m_elapsedMs = TickMs() - started;
             }
 
             // Before the audio, so that a receiver which has just asked is
@@ -450,7 +450,7 @@ private:
             // On a timer rather than per packet, and whether or not there is
             // any audio: a sender that has gone quiet is still there, and a
             // receiver that stopped seeing it would drop it off the list.
-            const unsigned long long now = GetTickCount64();
+            const unsigned long long now = TickMs();
             if (m_set.protocol == NP_FASTROUTE &&
                 now - lastBeacon >= (unsigned long long)kBeaconEveryMs)
             {

@@ -1,8 +1,9 @@
-#include "audio.h"
+#include "backend.h"
 #include "net.h"
 #include "util.h"
 
 #include <algorithm>
+#include <time.h>
 
 // ---------------------------------------------------------------------------
 // Pipeline semantics
@@ -15,9 +16,12 @@
 // That is what lets the three kinds interleave freely: putting an output above
 // a second input means the first output only carries the blocks above it.
 //
-// The first output block is the master clock. Its renderer calls Render() from
-// its own WASAPI event, so the whole graph runs at exactly the rate the sound
-// card consumes and nothing is buffered between the mix and the endpoint.
+// The first output device block is the master clock. Its renderer calls
+// Render() from its own PipeWire process callback, so the whole graph runs at
+// exactly the rate the sound card consumes and nothing is buffered between the
+// mix and the device. A Virtual Microphone is an output too, but it is only
+// run while something records from it, so it cannot be the clock; nor can a
+// recorder or a net sender, which have no clock of their own.
 // ---------------------------------------------------------------------------
 
 static const size_t kNone = (size_t)-1;
@@ -27,6 +31,94 @@ static float PctToGain(int pct)
     if (pct < 0) pct = 0;
     return (float)pct / 100.0f;
 }
+
+// ---------------------------------------------------------------------------
+// The stand-in clock
+//
+// A session with no output device - one that only records, or only sends to
+// the network, or only feeds a virtual microphone - still has to be run at
+// the session's rate by something. On Windows that was a renderer opened on
+// the default device playing silence. Here it is a timer: it renders one
+// quantum every quantum's worth of time and throws the result away, and it
+// touches no device at all. Holding the default device open, even silently,
+// would keep it from suspending and put a FastRoute stream next to the screen
+// reader's on the one device the screen reader needs.
+//
+// The captures still run on their own devices' clocks; the drift between
+// those and this one is what the rings' rate correction exists for.
+// ---------------------------------------------------------------------------
+namespace {
+
+class TimerClock : public Renderer
+{
+public:
+    ~TimerClock() override { Stop(); }
+
+    bool Start(const std::wstring& target, int rate, SourceFn source,
+               std::wstring* err) override
+    {
+        (void)target;
+        (void)err;
+        Stop();
+        m_rate = rate > 0 ? rate : kDefaultRate;
+        m_period = (unsigned)frpw::QuantumFor(m_rate);
+        m_source = std::move(source);
+        m_stop = false;
+        m_thread = std::thread([this] { Run(); });
+        return true;
+    }
+
+    void Stop() override
+    {
+        m_stop = true;
+        if (m_thread.joinable()) m_thread.join();
+        m_source = nullptr;
+    }
+
+    void Write(const float* src, size_t frames) override { (void)src; (void)frames; }
+    unsigned BufferFrames() const override { return m_period; }
+    unsigned PeriodFrames() const override { return m_period; }
+
+private:
+    void Run()
+    {
+        std::vector<float> buf((size_t)m_period * kChannels);
+        const long long periodNs = (long long)m_period * 1000000000LL / m_rate;
+        timespec next;
+        clock_gettime(CLOCK_MONOTONIC, &next);
+        while (!m_stop.load())
+        {
+            long long ns = next.tv_nsec + periodNs;
+            next.tv_sec += (time_t)(ns / 1000000000LL);
+            next.tv_nsec = (long)(ns % 1000000000LL);
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
+            if (m_stop.load()) break;
+            if (m_source) m_source(buf.data(), m_period);
+
+            // Fallen badly behind - the machine was suspended, say - so start
+            // the timeline again from now rather than rendering a burst to
+            // catch up with time that has gone.
+            timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            const long long behind = (now.tv_sec - next.tv_sec) * 1000000000LL +
+                                     (now.tv_nsec - next.tv_nsec);
+            if (behind > 200000000LL) next = now;
+        }
+    }
+
+    int m_rate = kDefaultRate;
+    unsigned m_period = 512;
+    SourceFn m_source;
+    std::thread m_thread;
+    std::atomic<bool> m_stop{ false };
+};
+
+const wchar_t kAsioText[] =
+    L"This session has an ASIO block, from a document made on Windows. ASIO is "
+    L"Windows only; replace the block with an Input Device or Output Device "
+    L"block (PipeWire reaches the same interfaces).";
+
+}   // namespace
 
 // Two blocks share a key when they can share one live audio stream. Editing a
 // block's volume or enabled flag keeps the key; retargeting it to a different
@@ -66,6 +158,12 @@ std::wstring Engine::KeyFor(const Block& b)
     }
     if (b.typeId == BT_OUTPUT_DEVICE)
         return L"out|" + b.deviceId;
+    // The device's name is what other programs see it as, so renaming it is a
+    // new device. The label is there because the name defaults to it.
+    if (b.typeId == BT_INPUT_VSPEAKER)
+        return L"vspk|" + b.virtualName + L"|" + b.label;
+    if (b.typeId == BT_OUT_VMIC)
+        return L"vmic|" + b.virtualName + L"|" + b.label;
     if (b.typeId == BT_INPUT_ASIO)
         return FormatW(L"asioin|%s|%d|%d", b.deviceId.c_str(), b.asioInLeft,
                        b.asioInRight);
@@ -109,8 +207,9 @@ std::wstring Engine::KeyFor(const Block& b)
 bool Engine::Start(const Session& s, std::wstring* err)
 {
     Stop();
+    if (!frpw::Ensure(err)) return false;
     if (!ApplySession(s, err)) { Stop(); return false; }
-    m_startTick = GetTickCount64();
+    m_startTick = TickMs();
     m_running = true;
     return true;
 }
@@ -129,30 +228,29 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
     }
     if (!hasInput)  { if (err) *err = L"This session has no input blocks."; return false; }
     if (!hasOutput) { if (err) *err = L"This session has no output blocks."; return false; }
-
-    // The pipeline runs at the master output endpoint's native rate, so that
-    // endpoint needs no conversion and can be opened on the low latency path.
-    // A master whose rate differs from the one already running means every
-    // stream has to be rebuilt, so hand that case straight to Start().
-    std::wstring masterDevice;
-    bool masterIsAsio = false;
     for (const Block& b : s.blocks)
-        if (b.Kind() == BlockKind::Output)
+        if (b.typeId == BT_INPUT_ASIO || b.typeId == BT_OUT_ASIO)
+        {
+            if (err) *err = kAsioText;
+            return false;
+        }
+
+    // The pipeline runs at the master output device's own rate, so that
+    // device's stream needs no conversion. With no output device to be the
+    // master, the default device's rate is what the graph will be running at
+    // anyway. A master whose rate differs from the one already running means
+    // every stream has to be rebuilt, so hand that case straight to Start().
+    std::wstring masterDevice;
+    for (const Block& b : s.blocks)
+        if (b.typeId == BT_OUTPUT_DEVICE)
         {
             masterDevice = b.deviceId;
-            masterIsAsio = (b.typeId == BT_OUT_ASIO);
             break;
         }
 
     int wantRate = kDefaultRate;
-    if (masterIsAsio)
-    {
-        // The driver decides, and it is opened to ask. A driver that cannot
-        // be asked leaves the default, and starting it will then say why.
-        if (!AsioQueryRate(masterDevice, &wantRate)) wantRate = kDefaultRate;
-    }
-    else if (!QueryEndpointFormat(masterDevice, true, &wantRate, nullptr))
-        wantRate = kDefaultRate;
+    if (!QueryEndpointFormat(masterDevice, true, &wantRate, nullptr))
+        wantRate = frpw::GraphRate() > 0 ? frpw::GraphRate() : kDefaultRate;
 
     if (!m_nodes.empty() && wantRate != m_rate)
     {
@@ -197,15 +295,6 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
 
         if (b.typeId == BT_INPUT_APP)
         {
-            if (!ProcessLoopbackAvailable())
-            {
-                if (err) *err = FormatW(
-                    L"Capturing a single application needs Windows 10 version 2004 "
-                    L"(build 19041) or later, and this is %s. Capture an input "
-                    L"device instead, or route the application to one.",
-                    WindowsVersionText().c_str());
-                return false;
-            }
             if (b.appSource != AS_NAMED)
             {
                 n->capture = MakeForegroundCapture(b.appSource == AS_FOLLOW, m_rate);
@@ -288,6 +377,12 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
             n->capture = MakeDeviceCapture(b.deviceId, m_rate);
             if (!n->capture->Start(err)) return false;
         }
+        else if (b.typeId == BT_INPUT_VSPEAKER)
+        {
+            n->capture = MakeVirtualSpeaker(VirtualBlockNodeName(b, s.name),
+                                            VirtualBlockDescription(b, s.name), m_rate);
+            if (!n->capture->Start(err)) return false;
+        }
         else if (b.typeId == BT_INPUT_STREAM)
         {
             if (b.url.empty())
@@ -302,7 +397,7 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
         }
         else if (b.typeId == BT_INPUT_SYSTEM)
         {
-            // Endpoint loopback takes the endpoint's whole mix, this session's
+            // A device's monitor takes the device's whole mix, this session's
             // own contribution included. Rendering back to the device being
             // captured is therefore a feedback loop, and the only honest thing
             // to do is refuse it: it does not go quiet, it builds.
@@ -343,15 +438,10 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
         {
             n->renderer.reset(new DeviceRenderer());   // started once the master is known
         }
-        else if (b.typeId == BT_INPUT_ASIO)
+        else if (b.typeId == BT_OUT_VMIC)
         {
-            n->capture = MakeAsioCapture(b, m_rate);
-            if (!n->capture->Start(err)) return false;
-        }
-        else if (b.typeId == BT_OUT_ASIO)
-        {
-            n->renderer = MakeAsioRenderer();          // started with the rest
-            n->renderer->Configure(b);
+            n->renderer = MakeVirtualMic(VirtualBlockNodeName(b, s.name),
+                                         VirtualBlockDescription(b, s.name));
         }
         else if (b.Kind() == BlockKind::Effect)
         {
@@ -428,11 +518,10 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
     for (size_t i = 0; i < count; ++i)
     {
         Node* n = (reuse[i] != kNone) ? m_nodes[reuse[i]].get() : created[i].get();
-        if (n->renderer) { newMaster = i; break; }
+        if (n->renderer && n->renderer->CanClock()) { newMaster = i; break; }
     }
-    // A session whose only output is a recorder has nothing to clock it, so a
-    // renderer is opened on the default device purely to drive the graph. It
-    // plays silence: with no master index set, nothing writes to its buffer.
+    // A session with no output device has nothing to clock it, so a timer
+    // stands in purely to drive the graph. See TimerClock.
     const bool needClock = (newMaster == kNone);
 
     Node* oldMasterNode = (m_master < m_nodes.size()) ? m_nodes[m_master].get() : nullptr;
@@ -520,27 +609,24 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
         if (!m_clock)
         {
             m_resyncPending.store(true);
-            m_clock.reset(new DeviceRenderer());
-            DeviceRenderer::SourceFn src =
+            m_clock.reset(new TimerClock());
+            Renderer::SourceFn src =
                 [this](float* out, size_t frames) { Render(out, frames); };
             if (!m_clock->Start(L"", m_rate, src, err))
             {
                 m_clock.reset();
-                if (err && err->empty())
-                    *err = L"A recording-only session still needs an output device to "
-                           L"run its clock, and the default one could not be opened.";
                 return false;
             }
         }
     }
     else if (newMasterNode != oldMasterNode)
     {
-        // Opening a WASAPI client is not instant, and every capture started
-        // above has been filling its ring the whole time. Left alone that
-        // startup backlog would sit in the FIFO for the rest of the session as
-        // pure latency. It is flushed on the first pull rather than here,
-        // because the client below takes milliseconds more to open and the
-        // rings would simply refill over that gap.
+        // Opening a stream is not instant, and every capture started above
+        // has been filling its ring the whole time. Left alone that startup
+        // backlog would sit in the FIFO for the rest of the session as pure
+        // latency. It is flushed on the first pull rather than here, because
+        // the stream below takes milliseconds more to link and the rings
+        // would simply refill over that gap.
         m_resyncPending.store(true);
 
         // The incoming master may already be running as a secondary output,
@@ -595,10 +681,6 @@ void Engine::Stop()
         if (n->trackRec) n->trackRec->Stop();
     }
     retired.clear();
-    // The nodes are gone, so whatever was holding the ASIO driver has let go
-    // of it; this closes it. A driver left open is one no other program can
-    // use, and somebody who stops a session expects their interface back.
-    AsioReleaseIfIdle();
     m_running = false;
 }
 
@@ -621,7 +703,7 @@ void Engine::GetStatus(Status* st)
     st->rate = m_rate;
 
     if (m_startTick)
-        st->runSeconds = (int)((GetTickCount64() - m_startTick) / 1000);
+        st->runSeconds = (int)((TickMs() - m_startTick) / 1000);
 
     int fxFrames = 0;
     for (std::unique_ptr<Node>& n : m_nodes)

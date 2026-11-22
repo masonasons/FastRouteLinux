@@ -15,10 +15,10 @@ extern "C" {
 // ---------------------------------------------------------------------------
 // Ogg Vorbis and Opus recording
 //
-// Windows has no encoder for either, the same gap the stream block runs into
-// from the other direction. The libraries are in the build for that, so they
-// serve here too and a recording can be made in the same formats a stream can
-// be played in.
+// Written by the reference libraries rather than through FFmpeg. They are in
+// the build for the stream block anyway (and were on Windows, which has no
+// encoder for either), so a recording is made by the same code on both
+// builds, in the same formats a stream can be played in.
 //
 // Both write an Ogg stream by hand: libogg does the framing, and what goes
 // into the pages is the codec's business.
@@ -30,8 +30,8 @@ namespace {
 // only ever one here, so anything unique to this file will do.
 static int NextSerial()
 {
-    static long counter = 0;
-    return (int)(GetTickCount() ^ (DWORD)(++counter * 2654435761u));
+    static std::atomic<unsigned> counter{ 0 };
+    return (int)((unsigned)TickMs() ^ ((++counter) * 2654435761u));
 }
 
 class OggWriterBase : public Recorder
@@ -63,7 +63,8 @@ protected:
     bool OpenFile(const std::wstring& path, std::wstring* err)
     {
         m_path = path;
-        if (_wfopen_s(&m_f, path.c_str(), L"wb") != 0 || !m_f)
+        m_f = WFopen(path, "wb");
+        if (!m_f)
         {
             if (err) *err = L"Could not create " + path;
             return false;

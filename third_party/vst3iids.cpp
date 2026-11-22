@@ -9,7 +9,8 @@
 // So this is that file, listing what a host needs: the factory to enumerate
 // with, the component and processor to run audio through, the controller to
 // read parameters from, the view to show an editor in, and the message and
-// stream types those hand back and forth.
+// stream types those hand back and forth. On Linux, the run loop an editor
+// asks the host for and the two handler types it registers with it.
 #include "pluginterfaces/base/funknown.h"
 #include "pluginterfaces/base/ipluginbase.h"
 #include "pluginterfaces/gui/iplugview.h"
@@ -25,6 +26,14 @@ namespace Steinberg {
 
 DEF_CLASS_IID (IPlugView)
 DEF_CLASS_IID (IPlugFrame)
+
+namespace Linux {
+
+DEF_CLASS_IID (IRunLoop)
+DEF_CLASS_IID (IEventHandler)
+DEF_CLASS_IID (ITimerHandler)
+
+}   // namespace Linux
 
 namespace Vst {
 

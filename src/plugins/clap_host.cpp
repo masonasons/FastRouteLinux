@@ -1,10 +1,16 @@
 #include "plugins.h"
+#include "runloop.h"
 #include "../util.h"
 
 #include <clap/clap.h>
+#include <dlfcn.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <atomic>
+#include <memory>
 #include <mutex>
+#include <poll.h>
 
 // ---------------------------------------------------------------------------
 // CLAP hosting
@@ -18,35 +24,36 @@
 // Only what a plugin can reasonably expect is implemented; the rest are
 // answered honestly with null, which the specification allows and plugins are
 // required to cope with.
+//
+// On Linux "what a plugin can reasonably expect" includes a share of the event
+// loop. An editor reads its own X11 connection, and it can only do that if the
+// host watches the connection's descriptor and runs its timers for it: the
+// posix-fd-support and timer-support extensions, which land in the registry
+// in runloop.h. thread-check goes with them, because a plugin that is told the
+// wrong thing about which thread it is on will assert, or worse, guess.
 // ---------------------------------------------------------------------------
 
 namespace {
 
-std::string Narrow(const std::wstring& w)
-{
-    if (w.empty()) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string out((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &out[0], n, nullptr, nullptr);
-    return out;
-}
+std::string Narrow(const std::wstring& w) { return ToUtf8(w); }
 
 std::wstring Widen(const char* s)
 {
     if (!s || !*s) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-    if (n <= 1) return std::wstring();
-    std::wstring out((size_t)n - 1, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, &out[0], n);
-    return out;
+    return FromUtf8(s);
 }
+
+// Set for the length of a process() call, so thread-check can say which
+// thread is the audio thread without having to know which one the backend
+// happens to run.
+thread_local bool t_inProcess = false;
 
 // A loaded .clap module. Modules are reference counted because two blocks may
 // use two plugins out of the same file, and `clap_entry::deinit` must be
 // called exactly once, after the last of them has gone.
 struct Module
 {
-    HMODULE dll = nullptr;
+    void* dll = nullptr;
     const clap_plugin_entry_t* entry = nullptr;
     std::wstring path;
     int refs = 0;
@@ -59,34 +66,38 @@ Module* AcquireModule(const std::wstring& path, std::wstring* err)
 {
     std::lock_guard<std::mutex> g(g_modLock);
     for (Module* m : g_modules)
-        if (IEquals(m->path, path)) { ++m->refs; return m; }
+        if (m->path == path) { ++m->refs; return m; }
 
-    HMODULE dll = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    // RTLD_LOCAL keeps one plugin's symbols from standing in for another's
+    // when two modules were built from the same framework at different
+    // versions, which is the ordinary case rather than the odd one.
+    void* dll = dlopen(ToUtf8(path).c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!dll)
     {
+        const char* why = dlerror();
         if (err) *err = FormatW(L"%s could not be loaded. %s", path.c_str(),
-                                HrText(HRESULT_FROM_WIN32(GetLastError())).c_str());
+                                why ? FromUtf8(why).c_str() : L"");
         return nullptr;
     }
 
-    auto entry = (const clap_plugin_entry_t*)GetProcAddress(dll, "clap_entry");
+    auto entry = (const clap_plugin_entry_t*)dlsym(dll, "clap_entry");
     if (!entry || !entry->init)
     {
-        FreeLibrary(dll);
+        dlclose(dll);
         if (err) *err = FormatW(L"%s is not a CLAP plugin: it has no clap_entry.",
                                 path.c_str());
         return nullptr;
     }
     if (!clap_version_is_compatible(entry->clap_version))
     {
-        FreeLibrary(dll);
+        dlclose(dll);
         if (err) *err = FormatW(L"%s was built for a later version of CLAP than "
                                 L"FastRoute understands.", path.c_str());
         return nullptr;
     }
     if (!entry->init(Narrow(path).c_str()))
     {
-        FreeLibrary(dll);
+        dlclose(dll);
         if (err) *err = FormatW(L"%s refused to initialise.", path.c_str());
         return nullptr;
     }
@@ -110,7 +121,7 @@ void ReleaseModule(Module* m)
         if (g_modules[i] == m) g_modules.erase(g_modules.begin() + (ptrdiff_t)i);
     if (m->entry && m->entry->deinit) m->entry->deinit();
     // The library is deliberately not freed. A plugin that has spun up a
-    // worker thread, registered a window class or left a static alive does not
+    // worker thread, registered an X11 error handler or left a static alive does not
     // necessarily survive having its code unmapped, and the cost of keeping it
     // is a few hundred kilobytes of address space until FastRoute exits.
     delete m;
@@ -146,7 +157,12 @@ class ClapInstance : public PluginInstance
 {
 public:
     ClapInstance() { m_host = MakeHost(this); }
-    ~ClapInstance() override { Stop(); ReleaseModule(m_module); }
+    ~ClapInstance() override
+    {
+        Stop();
+        RunLoopRemoveOwner(this);
+        ReleaseModule(m_module);
+    }
 
     bool Open(const PluginDesc& desc, std::wstring* err)
     {
@@ -179,6 +195,10 @@ public:
         m_params = (const clap_plugin_params_t*)m_plugin->get_extension(m_plugin, CLAP_EXT_PARAMS);
         m_gui    = (const clap_plugin_gui_t*)m_plugin->get_extension(m_plugin, CLAP_EXT_GUI);
         m_latency= (const clap_plugin_latency_t*)m_plugin->get_extension(m_plugin, CLAP_EXT_LATENCY);
+        m_fdExt  = (const clap_plugin_posix_fd_support_t*)
+                   m_plugin->get_extension(m_plugin, CLAP_EXT_POSIX_FD_SUPPORT);
+        m_timerExt = (const clap_plugin_timer_support_t*)
+                   m_plugin->get_extension(m_plugin, CLAP_EXT_TIMER_SUPPORT);
         ReadParams();
         return true;
     }
@@ -222,6 +242,12 @@ public:
         CloseEditor();
         m_plugin->destroy(m_plugin);
         m_plugin = nullptr;
+        // Whatever the plugin left registered with the run loop goes with it:
+        // a descriptor or timer whose plugin has been destroyed is a call into
+        // freed memory at the next pump.
+        RunLoopRemoveOwner(this);
+        m_fdExt = nullptr;
+        m_timerExt = nullptr;
     }
 
     void Process(float* buf, size_t frames) override
@@ -267,7 +293,9 @@ public:
             p.in_events = &in;
             p.out_events = &out;
 
+            t_inProcess = true;
             const clap_process_status st = m_plugin->process(m_plugin, &p);
+            t_inProcess = false;
             if (st == CLAP_PROCESS_ERROR)
             {
                 // Leave the audio as it was rather than passing on whatever the
@@ -338,7 +366,10 @@ public:
 
     bool HasEditor() const override { return m_gui != nullptr; }
 
-    bool OpenEditor(HWND parent, int* width, int* height, std::wstring* err) override
+    // `x11Parent` is the X11 window the editor is embedded in. Embedded rather
+    // than floating, because a floating editor is a second top level window
+    // that the screen reader has to be told about separately.
+    bool OpenEditor(unsigned long x11Parent, int* width, int* height, std::wstring* err) override
     {
         if (!m_gui || !m_plugin)
         {
@@ -347,25 +378,27 @@ public:
         }
         if (m_guiOpen) return true;
 
-        if (!m_gui->is_api_supported(m_plugin, CLAP_WINDOW_API_WIN32, false))
+        if (!m_gui->is_api_supported(m_plugin, CLAP_WINDOW_API_X11, false))
         {
-            if (err) *err = L"This plugin's editor cannot be shown on Windows.";
+            if (err) *err = L"This plugin's editor cannot be shown on X11.";
             return false;
         }
-        if (!m_gui->create(m_plugin, CLAP_WINDOW_API_WIN32, false))
+        if (!m_gui->create(m_plugin, CLAP_WINDOW_API_X11, false))
         {
             if (err) *err = L"The plugin's editor would not open.";
             return false;
         }
 
+        // X11 has no scale of its own to pass on; a plugin that cares reads
+        // the desktop's setting itself, and is entitled to refuse this.
         m_gui->set_scale(m_plugin, 1.0);
 
         uint32_t w = 0, h = 0;
         if (!m_gui->get_size(m_plugin, &w, &h)) { w = 640; h = 400; }
 
         clap_window_t win{};
-        win.api = CLAP_WINDOW_API_WIN32;
-        win.win32 = parent;
+        win.api = CLAP_WINDOW_API_X11;
+        win.x11 = (clap_xwnd)x11Parent;
         if (!m_gui->set_parent(m_plugin, &win))
         {
             m_gui->destroy(m_plugin);
@@ -390,6 +423,16 @@ public:
     bool EditorSize(int* width, int* height) override
     {
         if (!m_guiOpen || !m_gui || !m_plugin) return false;
+        // A size the plugin asked for itself (request_resize) is granted here,
+        // when the window asks: the host is supposed to resize and then tell
+        // the plugin, and this is the moment the window learns of it.
+        if (m_wantW && m_wantH)
+        {
+            uint32_t aw = m_wantW, ah = m_wantH;
+            m_wantW = m_wantH = 0;
+            if (m_gui->adjust_size) m_gui->adjust_size(m_plugin, &aw, &ah);
+            m_gui->set_size(m_plugin, aw, ah);
+        }
         uint32_t w = 0, h = 0;
         if (!m_gui->get_size(m_plugin, &w, &h)) return false;
         if (width) *width = (int)w;
@@ -468,10 +511,145 @@ private:
     }
 
     // --- the host side of the contract -------------------------------------
-    static const void* HostExt(const clap_host_t*, const char*) { return nullptr; }
+    static ClapInstance* Self(const clap_host_t* h)
+    {
+        return h ? static_cast<ClapInstance*>(h->host_data) : nullptr;
+    }
+
+    static const void* HostExt(const clap_host_t*, const char* id)
+    {
+        if (!id) return nullptr;
+        if (!std::strcmp(id, CLAP_EXT_THREAD_CHECK))     return &s_threadCheck;
+        if (!std::strcmp(id, CLAP_EXT_POSIX_FD_SUPPORT)) return &s_fdSupport;
+        if (!std::strcmp(id, CLAP_EXT_TIMER_SUPPORT))    return &s_timerSupport;
+        if (!std::strcmp(id, CLAP_EXT_GUI))              return &s_gui;
+        if (!std::strcmp(id, CLAP_EXT_PARAMS))           return &s_params;
+        if (!std::strcmp(id, CLAP_EXT_LATENCY))          return &s_latencyHost;
+        if (!std::strcmp(id, CLAP_EXT_LOG))              return &s_log;
+        if (!std::strcmp(id, CLAP_EXT_STATE))            return &s_state;
+        return nullptr;
+    }
     static void HostRequestRestart(const clap_host_t*) {}
     static void HostRequestProcess(const clap_host_t*) {}
-    static void HostRequestCallback(const clap_host_t*) {}
+    // The plugin wants on_main_thread called. Any thread may ask, the audio
+    // thread included, so this only queues; the UI's pump makes the call.
+    static void HostRequestCallback(const clap_host_t* h)
+    {
+        ClapInstance* self = Self(h);
+        if (!self) return;
+        RunLoopPost(self, [self] {
+            if (self->m_plugin && self->m_plugin->on_main_thread)
+                self->m_plugin->on_main_thread(self->m_plugin);
+        });
+    }
+
+    // thread-check. The main thread is the UI thread (see runloop.h); the
+    // audio thread is whichever one is inside process() right now.
+    static bool IsMainThread(const clap_host_t*) { return RunLoopIsMainThread(); }
+    static bool IsAudioThread(const clap_host_t*) { return t_inProcess; }
+
+    // posix-fd-support
+    static bool RegisterFd(const clap_host_t* h, int fd, clap_posix_fd_flags_t flags)
+    {
+        ClapInstance* self = Self(h);
+        if (!self || fd < 0) return false;
+        RunLoopAddFd(self, nullptr, fd, PollEvents(flags), [self](int f, int revents) {
+            if (!self->m_plugin || !self->m_fdExt || !self->m_fdExt->on_fd) return;
+            clap_posix_fd_flags_t got = 0;
+            if (revents & POLLIN)  got |= CLAP_POSIX_FD_READ;
+            if (revents & POLLOUT) got |= CLAP_POSIX_FD_WRITE;
+            if (revents & (POLLERR | POLLHUP | POLLNVAL)) got |= CLAP_POSIX_FD_ERROR;
+            self->m_fdExt->on_fd(self->m_plugin, f, got);
+        });
+        return true;
+    }
+    static bool ModifyFd(const clap_host_t* h, int fd, clap_posix_fd_flags_t flags)
+    {
+        ClapInstance* self = Self(h);
+        if (!self) return false;
+        RunLoopModifyFd(self, fd, PollEvents(flags));
+        return true;
+    }
+    static bool UnregisterFd(const clap_host_t* h, int fd)
+    {
+        ClapInstance* self = Self(h);
+        if (!self) return false;
+        RunLoopRemoveFd(self, fd);
+        return true;
+    }
+    static short PollEvents(clap_posix_fd_flags_t flags)
+    {
+        short ev = 0;
+        if (flags & CLAP_POSIX_FD_READ)  ev |= POLLIN;
+        if (flags & CLAP_POSIX_FD_WRITE) ev |= POLLOUT;
+        // Errors are reported by poll whether asked for or not.
+        return ev;
+    }
+
+    // timer-support
+    static bool RegisterTimer(const clap_host_t* h, uint32_t periodMs, clap_id* timerId)
+    {
+        ClapInstance* self = Self(h);
+        if (!self || !timerId) return false;
+        // The id is only known once the timer exists, and the callback needs
+        // it, so it is passed through a shared slot.
+        auto idSlot = std::make_shared<clap_id>(CLAP_INVALID_ID);
+        const unsigned id = RunLoopAddTimer(self, nullptr, periodMs, [self, idSlot] {
+            if (self->m_plugin && self->m_timerExt && self->m_timerExt->on_timer)
+                self->m_timerExt->on_timer(self->m_plugin, *idSlot);
+        });
+        *idSlot = (clap_id)id;
+        *timerId = (clap_id)id;
+        return true;
+    }
+    static bool UnregisterTimer(const clap_host_t* h, clap_id timerId)
+    {
+        ClapInstance* self = Self(h);
+        if (!self) return false;
+        return RunLoopRemoveTimer(self, (unsigned)timerId);
+    }
+
+    // gui. The editor's window belongs to the UI; all this does is remember a
+    // size the plugin asked for, for EditorSize to hand over.
+    static void GuiResizeHintsChanged(const clap_host_t*) {}
+    static bool GuiRequestResize(const clap_host_t* h, uint32_t w, uint32_t hh)
+    {
+        ClapInstance* self = Self(h);
+        if (!self || !w || !hh) return false;
+        self->m_wantW = w;
+        self->m_wantH = hh;
+        return true;
+    }
+    static bool GuiRequestShow(const clap_host_t*) { return false; }
+    static bool GuiRequestHide(const clap_host_t*) { return false; }
+    static void GuiClosed(const clap_host_t*, bool) {}
+
+    // params. Nothing is cached here that a rescan would invalidate: values
+    // are read from the plugin whenever they are shown.
+    static void ParamsRescan(const clap_host_t*, clap_param_rescan_flags) {}
+    static void ParamsClear(const clap_host_t*, clap_id, clap_param_clear_flags) {}
+    static void ParamsRequestFlush(const clap_host_t*) {}
+
+    static void LatencyChanged(const clap_host_t*) {}
+    static void StateMarkDirty(const clap_host_t*) {}
+
+    // A plugin's own complaints about itself, or about us, go to standard
+    // error for whoever is debugging; the error log is for the user, and a
+    // plugin's debug chatter is not something the user can act on.
+    static void Log(const clap_host_t*, clap_log_severity severity, const char* msg)
+    {
+        if (severity >= CLAP_LOG_ERROR && msg)
+            std::fprintf(stderr, "CLAP plugin: %s\n", msg);
+    }
+
+    static const clap_host_thread_check_t    s_threadCheck;
+    static const clap_host_posix_fd_support_t s_fdSupport;
+    static const clap_host_timer_support_t   s_timerSupport;
+    static const clap_host_gui_t             s_gui;
+    static const clap_host_params_t          s_params;
+    static const clap_host_latency_t         s_latencyHost;
+    static const clap_host_log_t             s_log;
+    static const clap_host_state_t           s_state;
 
     static clap_host_t MakeHost(ClapInstance* self)
     {
@@ -495,6 +673,10 @@ private:
     const clap_plugin_params_t* m_params = nullptr;
     const clap_plugin_gui_t* m_gui = nullptr;
     const clap_plugin_latency_t* m_latency = nullptr;
+    const clap_plugin_posix_fd_support_t* m_fdExt = nullptr;
+    const clap_plugin_timer_support_t* m_timerExt = nullptr;
+    // A size the plugin asked for and the window has not been given yet.
+    std::atomic<uint32_t> m_wantW{ 0 }, m_wantH{ 0 };
 
     std::vector<PlugParam> m_paramList;
     std::vector<float> m_left, m_right;
@@ -504,6 +686,21 @@ private:
     int64_t m_steady = 0;
     bool m_active = false, m_processing = false, m_guiOpen = false;
 };
+
+const clap_host_thread_check_t ClapInstance::s_threadCheck = {
+    ClapInstance::IsMainThread, ClapInstance::IsAudioThread };
+const clap_host_posix_fd_support_t ClapInstance::s_fdSupport = {
+    ClapInstance::RegisterFd, ClapInstance::ModifyFd, ClapInstance::UnregisterFd };
+const clap_host_timer_support_t ClapInstance::s_timerSupport = {
+    ClapInstance::RegisterTimer, ClapInstance::UnregisterTimer };
+const clap_host_gui_t ClapInstance::s_gui = {
+    ClapInstance::GuiResizeHintsChanged, ClapInstance::GuiRequestResize,
+    ClapInstance::GuiRequestShow, ClapInstance::GuiRequestHide, ClapInstance::GuiClosed };
+const clap_host_params_t ClapInstance::s_params = {
+    ClapInstance::ParamsRescan, ClapInstance::ParamsClear, ClapInstance::ParamsRequestFlush };
+const clap_host_latency_t ClapInstance::s_latencyHost = { ClapInstance::LatencyChanged };
+const clap_host_log_t ClapInstance::s_log = { ClapInstance::Log };
+const clap_host_state_t ClapInstance::s_state = { ClapInstance::StateMarkDirty };
 
 }   // namespace
 

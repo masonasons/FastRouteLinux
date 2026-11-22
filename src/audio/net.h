@@ -20,16 +20,19 @@
 // discovered by asking rather than by listening, through a ping that every
 // VBAN host answers.
 //
-// Nothing in here opens an audio device or touches a window. Winsock is
-// started on demand and counted, so a session with four net blocks starts it
-// once and stops it once.
+// Nothing in here opens an audio device or touches a window. The wire formats
+// are byte for byte the Windows build's, so a FastRoute on Linux and one on
+// Windows hear each other, list each other and play each other's streams.
 // ---------------------------------------------------------------------------
 
 #include <cstdint>
 
 namespace net {
 
-// Winsock, reference counted. Every socket holds one for its lifetime.
+// Networking, reference counted. Every socket holds one for its lifetime. On
+// Windows this was Winsock's WSAStartup; BSD sockets need no starting, so here
+// it only keeps the count, and stays so the callers read the same on both
+// builds.
 bool Startup(std::wstring* err);
 void Shutdown();
 
@@ -61,7 +64,7 @@ std::wstring HostName();
 //
 // Thin on purpose - enough to bind, join a group, send and receive with a
 // timeout, and nothing that hides an error. The handle is kept as an integer
-// so that winsock2.h stays inside net.cpp.
+// so that the socket headers stay inside net.cpp.
 // ---------------------------------------------------------------------------
 class Udp
 {
@@ -107,7 +110,7 @@ public:
 private:
     static const uintptr_t kInvalid = (uintptr_t)~(uintptr_t)0;
     uintptr_t m_s = kInvalid;
-    bool m_winsock = false;
+    bool m_started = false;
     std::vector<uint32_t> m_joined;
 };
 
@@ -368,7 +371,7 @@ struct Peer
     int      packetFrames = 0;
     std::wstring name;
     std::wstring host;
-    unsigned long long lastSeen = 0;   // GetTickCount64 when last heard
+    unsigned long long lastSeen = 0;   // TickMs() when last heard
 
     // "Desk mic on DESKPC - Opus, 48 kHz stereo"
     std::wstring Label() const;

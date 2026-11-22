@@ -1,85 +1,29 @@
-#include "audio.h"
+#include "backend.h"
 #include "util.h"
 
-#include <mmdeviceapi.h>
-#include <audioclient.h>
-#include <audioclientactivationparams.h>
-#include <avrt.h>
 #include <map>
 #include <algorithm>
+#include <condition_variable>
+#include <unistd.h>
 
 // ---------------------------------------------------------------------------
-// Runtime feature detection
+// Captures, on PipeWire
 //
-// ActivateAudioInterfaceAsync is exported by mmdevapi.dll only from Windows 8.
-// Importing it the ordinary way puts it in the import table, and Windows 7
-// then refuses to start the process at all - not a missing feature, a missing
-// application. It is resolved by hand so the rest of FastRoute still runs.
+// Every capture is a pw_stream in the input direction, asking for float32
+// stereo at the session's rate and channel positions FL,FR, so PipeWire's own
+// converter does whatever resampling and channel mapping the other end needs -
+// the job AUTOCONVERTPCM did on Windows. What arrives is written into the
+// capture's ring exactly as the WASAPI capture loop wrote it, and the mixer
+// reads it out from there on the master output's clock.
+//
+// What a capture is pointed at is a matter of properties:
+//   * an input device: target.object is the source's node.name;
+//   * a whole output device: the sink's node.name with stream.capture.sink,
+//     which reads its monitor;
+//   * an application: target.object is the serial of that application's own
+//     output stream node. One stream per node, so an application with three
+//     streams open is three captures, mixed.
 // ---------------------------------------------------------------------------
-
-typedef HRESULT (STDAPICALLTYPE* PFN_ActivateAudioInterfaceAsync)(
-    LPCWSTR, REFIID, PROPVARIANT*,
-    IActivateAudioInterfaceCompletionHandler*,
-    IActivateAudioInterfaceAsyncOperation**);
-
-static PFN_ActivateAudioInterfaceAsync ActivateAsyncFn()
-{
-    static PFN_ActivateAudioInterfaceAsync fn = []() -> PFN_ActivateAudioInterfaceAsync {
-        // Left loaded: mmdevapi is in the process for the lifetime of any
-        // audio work anyway.
-        HMODULE m = LoadLibraryW(L"mmdevapi.dll");
-        return m ? (PFN_ActivateAudioInterfaceAsync)
-                       GetProcAddress(m, "ActivateAudioInterfaceAsync")
-                 : nullptr;
-    }();
-    return fn;
-}
-
-static bool OsVersion(DWORD* major, DWORD* minor, DWORD* build)
-{
-    // GetVersionEx reports 6.2 to anything without a supportedOS manifest
-    // entry, which would make every Windows 10 look like Windows 8. RtlGetVersion
-    // is not shimmed and answers with the truth.
-    typedef LONG (WINAPI* PFN_RtlGetVersion)(OSVERSIONINFOW*);
-    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
-    PFN_RtlGetVersion get = nt ? (PFN_RtlGetVersion)GetProcAddress(nt, "RtlGetVersion")
-                               : nullptr;
-    if (!get) return false;
-
-    OSVERSIONINFOW vi{};
-    vi.dwOSVersionInfoSize = sizeof(vi);
-    if (get(&vi) != 0) return false;
-    if (major) *major = vi.dwMajorVersion;
-    if (minor) *minor = vi.dwMinorVersion;
-    if (build) *build = vi.dwBuildNumber;
-    return true;
-}
-
-std::wstring WindowsVersionText()
-{
-    DWORD major = 0, minor = 0, build = 0;
-    if (!OsVersion(&major, &minor, &build)) return L"this version of Windows";
-    return FormatW(L"Windows %lu.%lu (build %lu)", major, minor, build);
-}
-
-bool ProcessLoopbackAvailable()
-{
-    static bool ok = []() {
-        if (!ActivateAsyncFn()) return false;          // Windows 7: no export
-        DWORD major = 0, build = 0;
-        if (!OsVersion(&major, nullptr, &build)) return false;
-        // Process loopback activation arrived in Windows 10 2004. Before that
-        // the export exists but rejects these activation parameters.
-        return major > 10 || (major == 10 && build >= 19041);
-    }();
-    return ok;
-}
-
-bool BlockTypeAvailable(const std::wstring& typeId)
-{
-    if (typeId == BT_INPUT_APP) return ProcessLoopbackAvailable();
-    return true;   // stream blocks work without Media Foundation, on Ogg
-}
 
 // ---------------------------------------------------------------------------
 // Ring buffer
@@ -177,7 +121,14 @@ size_t Ring::Read(float* dst, size_t frames)
     // afterwards was counted in. The measured ratio then climbed past the
     // threshold, the correction engaged, and the pitch rode the buffer depth
     // from then on. That was the wander.
-    const bool idle = (m_count == 0 && arrived == 0);
+    //
+    // "Nothing in the ring" includes the last two frames: the interpolator
+    // needs three to make one, so a source that stopped mid-read leaves two
+    // behind that no read can ever consume. Counting those as a dropout on
+    // every read afterwards reported a hundred glitches a second for a
+    // paused player. (WASAPI kept delivering silent packets, so it never
+    // showed there; a paused PipeWire stream delivers nothing at all.)
+    const bool idle = (m_count <= 2 && arrived == 0);
 
     // Rate measurement.
     //
@@ -310,445 +261,340 @@ void Ring::Clear()
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-static void FillMixFormat(WAVEFORMATEX& wfx, int rate)
+// PipeWire hands a capture whatever the graph's quantum is, and the graph can
+// be running at a larger one than FastRoute asked for - another client can
+// ask for more, and a Bluetooth device often does. A cushion smaller than a
+// packet would leave the ring starving on every cycle in which the mixer runs
+// before the capture, so the prime grows to a packet and a half when the
+// packets are larger than the cushion, short of the backlog ceiling.
+size_t AdaptivePrime(size_t prime, unsigned packetFrames, int rate)
 {
-    wfx.wFormatTag      = WAVE_FORMAT_IEEE_FLOAT;
-    wfx.nChannels       = (WORD)kChannels;
-    wfx.nSamplesPerSec  = (DWORD)rate;
-    wfx.wBitsPerSample  = 32;
-    wfx.nBlockAlign     = (WORD)(kChannels * 4);
-    wfx.nAvgBytesPerSec = (DWORD)rate * wfx.nBlockAlign;
-    wfx.cbSize          = 0;
+    const size_t packet = packetFrames;
+    size_t want = packet + packet / 2;
+    if (want <= prime) return prime;
+    const size_t ceiling = (size_t)MaxBacklogFor(rate);
+    if (ceiling > packet && want > ceiling - packet) want = ceiling - packet;
+    return want > prime ? want : prime;
 }
 
-// Pump a capture client until asked to stop.
-static void CaptureLoop(IAudioCaptureClient* cap, IAudioClient* client,
-                        HANDLE evt, Ring& ring, std::atomic<bool>& stop,
-                        CaptureSource* owner)
-{
-    DWORD taskIndex = 0;
-    HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+namespace {
 
-    std::vector<float> silence(4096 * (size_t)kChannels, 0.0f);
+class StreamCaptureSource;
 
-    while (!stop.load())
-    {
-        DWORD wait = WaitForSingleObject(evt, 200);
-        if (stop.load()) break;
-        if (wait != WAIT_OBJECT_0) continue;   // timeout: the source is idle
-
-        UINT32 packet = 0;
-        while (SUCCEEDED(cap->GetNextPacketSize(&packet)) && packet > 0)
-        {
-            BYTE* data = nullptr;
-            UINT32 frames = 0;
-            DWORD flags = 0;
-            if (FAILED(cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
-
-            if (frames)
-            {
-                if (owner) owner->NotePacket(frames);
-                if (flags & AUDCLNT_BUFFERFLAGS_SILENT)
-                {
-                    if (silence.size() < (size_t)frames * kChannels)
-                        silence.assign((size_t)frames * kChannels, 0.0f);
-                    ring.Write(silence.data(), frames);
-                }
-                else
-                {
-                    ring.Write(reinterpret_cast<const float*>(data), frames);
-                }
-            }
-            cap->ReleaseBuffer(frames);
-        }
-    }
-
-    client->Stop();
-    if (mm) AvRevertMmThreadCharacteristics(mm);
-}
-
-// ---------------------------------------------------------------------------
-// Capture from a physical input endpoint (microphone, line in, ...)
-// ---------------------------------------------------------------------------
-
-class DeviceCapture : public CaptureSource
+// One capture stream feeding one CaptureSource's ring.
+class CaptureStream : public frpw::Stream
 {
 public:
-    DeviceCapture(std::wstring id, int rate)
-        : CaptureSource(rate), m_id(std::move(id)) {}
-    ~DeviceCapture() override { Stop(); }
+    CaptureStream(Ring& ring, StreamCaptureSource* owner) : m_ring(ring), m_owner(owner) {}
+    ~CaptureStream() override { Close(); }
+
+    // Set when the stream is opened. The first packet after that primes the
+    // ring afresh: a stream links some time after it is opened - for an
+    // application capture, after the session has already started pulling -
+    // and the mixer will have drained the cushion it was given at the start
+    // into silence while it waited.
+    std::atomic<bool> fresh{ true };
+
+protected:
+    void OnProcess() override
+    {
+        pw_stream* s = Get();
+        pw_buffer* b = s ? pw_stream_dequeue_buffer(s) : nullptr;
+        if (!b) return;
+        spa_buffer* buf = b->buffer;
+        if (buf->n_datas > 0 && buf->datas[0].data && buf->datas[0].chunk)
+        {
+            const spa_data& d = buf->datas[0];
+            const uint32_t off = SPA_MIN(d.chunk->offset, d.maxsize);
+            const uint32_t size = SPA_MIN(d.chunk->size, d.maxsize - off);
+            const uint32_t stride = (uint32_t)(sizeof(float) * kChannels);
+            const uint32_t frames = size / stride;
+            if (frames)
+            {
+                FirstPacket(frames);
+                m_ring.Write((const float*)((const uint8_t*)d.data + off), frames);
+            }
+        }
+        pw_stream_queue_buffer(s, b);
+    }
+
+private:
+    void FirstPacket(uint32_t frames);
+
+    Ring& m_ring;
+    StreamCaptureSource* m_owner;
+};
+
+const uint32_t kCaptureFlags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
+                               PW_STREAM_FLAG_RT_PROCESS;
+
+// How long Start() waits for PipeWire to link and negotiate a capture before
+// giving up waiting and letting it come up on its own. The session manager
+// normally takes a few milliseconds.
+const int kOpenWaitMs = 3000;
+
+// A capture stream on something, built from properties. The subclasses only
+// say what it is pointed at and what to say when that does not work.
+class StreamCaptureSource : public CaptureSource
+{
+public:
+    explicit StreamCaptureSource(int rate) : CaptureSource(rate), m_stream(m_ring, this) {}
+    ~StreamCaptureSource() override { Stop(); }
 
     bool Start(std::wstring* err) override
     {
-        m_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        m_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        m_stop = false;
-        m_thread = std::thread([this] { ThreadMain(); });
-        WaitForSingleObject(m_ready, 5000);
-        if (!m_initOk)
+        if (!frpw::Ensure(err)) return false;
+        std::wstring why;
+        if (!Precheck(&why))
         {
-            if (err) *err = m_initErr.empty() ? L"Could not open the input device." : m_initErr;
-            Stop();
+            if (err) *err = why;
+            return false;
+        }
+        m_ring.Clear();
+        m_ring.PrimeSilence(m_prime);
+        m_stream.fresh.store(true);
+        pw_properties* props = Props();
+        if (!m_stream.Open(PW_DIRECTION_INPUT, props, m_rate, kCaptureFlags, WaitMs(), &why))
+        {
+            if (err) *err = FailText(why);
             return false;
         }
         return true;
     }
 
-    void Stop() override
+    void Stop() override { m_stream.Close(); }
+
+    void Resync() override
     {
-        m_stop = true;
-        if (m_event) SetEvent(m_event);
-        if (m_thread.joinable()) m_thread.join();
-        if (m_event) { CloseHandle(m_event); m_event = nullptr; }
-        if (m_ready) { CloseHandle(m_ready); m_ready = nullptr; }
+        m_ring.Clear();
+        m_ring.PrimeSilence(AdaptivePrime(m_prime, PacketFrames(), m_rate));
     }
 
-private:
-    void ThreadMain()
+    bool Failed() const { return m_stream.State() == PW_STREAM_STATE_ERROR; }
+
+    void Prime(unsigned packetFrames)
     {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        NotePacket(packetFrames);
+        m_ring.Clear();
+        m_ring.PrimeSilence(AdaptivePrime(m_prime, packetFrames, m_rate));
+    }
 
-        IMMDevice* dev = nullptr;
-        IAudioClient* client = nullptr;
-        IAudioCaptureClient* cap = nullptr;
+protected:
+    virtual bool Precheck(std::wstring* why) { (void)why; return true; }
+    virtual pw_properties* Props() = 0;
+    virtual std::wstring FailText(const std::wstring& why) = 0;
+    virtual int WaitMs() const { return kOpenWaitMs; }
 
-        HRESULT hr = OpenEndpoint(m_id, false, &dev);
-        if (SUCCEEDED(hr))
-            hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client);
+    CaptureStream m_stream;
+};
 
-        // Deliberately NOT the IAudioClient3 minimum-period path here. On at
-        // least one endpoint it hands back 1 ms packets at roughly 1.22x real
-        // time, so the ring overruns and the stream is shredded. The plain
-        // shared-mode path with AUTOCONVERTPCM asks Windows' own resampler for
-        // our exact format, which pins the rate. The few milliseconds the
-        // shorter period would have saved are not worth that risk.
-        // Deliberately NOT the IAudioClient3 minimum-period path here. On at
-        // least one endpoint it hands back 1 ms packets at about 1.22x real
-        // time. The resampler now absorbs that without dropping a sample, but
-        // resampling by 22% is a real quality cost for a couple of milliseconds
-        // of period, so we ask Windows' own converter for our exact format and
-        // let the resampler handle genuine drift instead.
-        if (SUCCEEDED(hr))
+void CaptureStream::FirstPacket(uint32_t frames)
+{
+    if (fresh.exchange(false)) m_owner->Prime(frames);
+    else m_owner->NotePacket(frames);
+}
+
+// ---------------------------------------------------------------------------
+// Capture from an input device (microphone, line in, a virtual source ...)
+// ---------------------------------------------------------------------------
+class DeviceCapture : public StreamCaptureSource
+{
+public:
+    DeviceCapture(std::wstring id, int rate) : StreamCaptureSource(rate), m_id(std::move(id)) {}
+    ~DeviceCapture() override { Stop(); }
+
+private:
+    bool Precheck(std::wstring* why) override
+    {
+        if (m_id.empty() || frpw::FindNodeByName(ToUtf8(m_id), nullptr)) return true;
+        const std::wstring name = EndpointNameById(m_id, false);
+        *why = FormatW(L"The input device %s is not connected.",
+                       name.empty() ? m_id.c_str() : name.c_str());
+        return false;
+    }
+
+    pw_properties* Props() override
+    {
+        pw_properties* p = frpw::StreamProps("fastroute.capture", "Audio", "Capture", m_rate);
+        pw_properties_set(p, PW_KEY_MEDIA_ROLE, "Production");
+        pw_properties_set(p, PW_KEY_NODE_DESCRIPTION, "FastRoute input");
+        if (!m_id.empty())
         {
-            WAVEFORMATEX wfx{};
-            FillMixFormat(wfx, m_rate);
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
-                                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                                    1000000 /* headroom, not latency: we drain
-                                               on every event */,
-                                    0, &wfx, nullptr);
+            // A named device and nothing else. Falling back to the default
+            // when it goes would quietly put somebody else's microphone into
+            // the session; WASAPI would simply have stopped.
+            pw_properties_set(p, PW_KEY_TARGET_OBJECT, ToUtf8(m_id).c_str());
+            pw_properties_set(p, PW_KEY_NODE_DONT_RECONNECT, "true");
+            pw_properties_set(p, "node.dont-fallback", "true");
         }
+        // With no id it follows the default input, as the system's own
+        // recorder does, rather than staying on the one that was default
+        // when the session started.
+        return p;
+    }
 
-        if (SUCCEEDED(hr)) hr = client->SetEventHandle(m_event);
-        if (SUCCEEDED(hr)) hr = client->GetService(IID_PPV_ARGS(&cap));
-        if (SUCCEEDED(hr)) hr = client->Start();
-
-        m_initOk = SUCCEEDED(hr);
-        if (!m_initOk) m_initErr = L"Input device could not be opened (" + HrText(hr) + L").";
-        SetEvent(m_ready);
-
-        if (m_initOk)
-        {
-            m_ring.PrimeSilence(PrimeFramesFor(m_rate));
-            CaptureLoop(cap, client, m_event, m_ring, m_stop, this);
-        }
-
-        if (cap) cap->Release();
-        if (client) client->Release();
-        if (dev) dev->Release();
-        CoUninitialize();
+    std::wstring FailText(const std::wstring& why) override
+    {
+        return FormatW(L"The input device could not be opened (%s).", why.c_str());
     }
 
     std::wstring m_id;
-    HANDLE m_ready = nullptr;
-    bool m_initOk = false;
-    std::wstring m_initErr;
 };
 
 // ---------------------------------------------------------------------------
-// Per-process loopback capture (Windows 10 2004 and later)
+// Everything playing on an output device, from its monitor
+//
+// It takes the device's whole mix, which means it cannot leave an application
+// out - and it takes FastRoute's own output too, so a session must not render
+// to the device it is capturing. The engine refuses that combination.
 // ---------------------------------------------------------------------------
-
-class ActivateHandler : public IActivateAudioInterfaceCompletionHandler, public IAgileObject
+class LoopbackCapture : public StreamCaptureSource
 {
 public:
-    ActivateHandler() { m_done = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
-
-    HRESULT Wait(DWORD ms, IAudioClient** out)
-    {
-        *out = nullptr;
-        if (WaitForSingleObject(m_done, ms) != WAIT_OBJECT_0)
-            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-        if (FAILED(m_hr)) return m_hr;
-        *out = m_client;
-        m_client = nullptr;
-        return S_OK;
-    }
-
-    STDMETHODIMP ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override
-    {
-        HRESULT hrActivate = S_OK;
-        IUnknown* unk = nullptr;
-        m_hr = op->GetActivateResult(&hrActivate, &unk);
-        if (SUCCEEDED(m_hr)) m_hr = hrActivate;
-        if (SUCCEEDED(m_hr) && unk) m_hr = unk->QueryInterface(IID_PPV_ARGS(&m_client));
-        if (unk) unk->Release();
-        SetEvent(m_done);
-        return S_OK;
-    }
-
-    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override
-    {
-        if (!ppv) return E_POINTER;
-        if (riid == __uuidof(IUnknown) ||
-            riid == __uuidof(IActivateAudioInterfaceCompletionHandler))
-            *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
-        else if (riid == __uuidof(IAgileObject))
-            *ppv = static_cast<IAgileObject*>(this);
-        else { *ppv = nullptr; return E_NOINTERFACE; }
-        AddRef();
-        return S_OK;
-    }
-    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&m_ref); }
-    STDMETHODIMP_(ULONG) Release() override
-    {
-        ULONG n = InterlockedDecrement(&m_ref);
-        if (n == 0) delete this;
-        return n;
-    }
+    LoopbackCapture(std::wstring id, int rate) : StreamCaptureSource(rate), m_id(std::move(id)) {}
+    ~LoopbackCapture() override { Stop(); }
 
 private:
-    ~ActivateHandler()
+    bool Precheck(std::wstring* why) override
     {
-        if (m_client) m_client->Release();
-        if (m_done) CloseHandle(m_done);
+        if (m_id.empty() || frpw::FindNodeByName(ToUtf8(m_id), nullptr)) return true;
+        const std::wstring name = EndpointNameById(m_id, true);
+        *why = FormatW(L"The output device %s is not connected.",
+                       name.empty() ? m_id.c_str() : name.c_str());
+        return false;
     }
 
-    LONG m_ref = 1;
-    HANDLE m_done = nullptr;
-    HRESULT m_hr = E_FAIL;
-    IAudioClient* m_client = nullptr;
+    pw_properties* Props() override
+    {
+        pw_properties* p = frpw::StreamProps("fastroute.monitor", "Audio", "Capture", m_rate);
+        pw_properties_set(p, PW_KEY_NODE_DESCRIPTION, "FastRoute system audio");
+        pw_properties_set(p, PW_KEY_STREAM_CAPTURE_SINK, "true");
+        if (!m_id.empty())
+        {
+            pw_properties_set(p, PW_KEY_TARGET_OBJECT, ToUtf8(m_id).c_str());
+            pw_properties_set(p, PW_KEY_NODE_DONT_RECONNECT, "true");
+            pw_properties_set(p, "node.dont-fallback", "true");
+        }
+        return p;
+    }
+
+    std::wstring FailText(const std::wstring& why) override
+    {
+        return FormatW(L"The output device could not be captured (%s).", why.c_str());
+    }
+
+    std::wstring m_id;
 };
 
-class ProcessLoopback : public CaptureSource
+// ---------------------------------------------------------------------------
+// One application output stream
+//
+// Pointed at the stream node itself, by serial, with dont-reconnect so that
+// when the application closes the stream this capture ends with it instead
+// of being moved by the session manager onto some default device - which
+// would put everything on that device into the mix.
+// ---------------------------------------------------------------------------
+class NodeCapture : public StreamCaptureSource
 {
 public:
-    ProcessLoopback(unsigned long pid, int rate)
-        : CaptureSource(rate), m_pid(pid) {}
-    ~ProcessLoopback() override { Stop(); }
+    NodeCapture(uint64_t serial, int rate) : StreamCaptureSource(rate), m_serial(serial) {}
+    ~NodeCapture() override { Stop(); }
 
-    bool Start(std::wstring* err) override
+private:
+    pw_properties* Props() override
     {
-        m_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        m_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        m_stop = false;
-        m_thread = std::thread([this] { ThreadMain(); });
-        WaitForSingleObject(m_ready, 5000);
-        if (!m_initOk)
+        pw_properties* p = frpw::StreamProps("fastroute.app", "Audio", "Capture", m_rate);
+        pw_properties_set(p, PW_KEY_NODE_DESCRIPTION, "FastRoute application capture");
+        pw_properties_setf(p, PW_KEY_TARGET_OBJECT, "%llu", (unsigned long long)m_serial);
+        pw_properties_set(p, PW_KEY_NODE_DONT_RECONNECT, "true");
+        pw_properties_set(p, "node.dont-fallback", "true");
+        return p;
+    }
+
+    std::wstring FailText(const std::wstring& why) override
+    {
+        return FormatW(L"The application's audio could not be captured (%s).", why.c_str());
+    }
+
+    // The mixed capture opens these as the applications appear and does not
+    // wait on each one: a stream that fails is simply not in the mix.
+    int WaitMs() const override { return 0; }
+
+    uint64_t m_serial;
+};
+
+// ---------------------------------------------------------------------------
+// A Virtual Speaker block: an output device other programs can play into,
+// for as long as the session runs. It is a stream whose media class is
+// Audio/Sink, so the desktop lists it with the sound cards; what is played to
+// it comes in here exactly as a capture would.
+// ---------------------------------------------------------------------------
+class VirtualSpeakerCapture : public StreamCaptureSource
+{
+public:
+    VirtualSpeakerCapture(std::string nodeName, std::string description, int rate)
+        : StreamCaptureSource(rate), m_nodeName(std::move(nodeName)),
+          m_description(std::move(description)) {}
+    ~VirtualSpeakerCapture() override { Stop(); }
+
+private:
+    bool Precheck(std::wstring* why) override
+    {
+        frpw::Node n;
+        if (frpw::FindNodeByName(m_nodeName, &n))
         {
-            if (err) *err = m_initErr;
-            Stop();
+            *why = FormatW(L"There is already a device called %hs. Give this block "
+                           L"a different device name.", m_nodeName.c_str());
             return false;
         }
         return true;
     }
 
-    void Stop() override
+    pw_properties* Props() override
     {
-        m_stop = true;
-        if (m_event) SetEvent(m_event);
-        if (m_thread.joinable()) m_thread.join();
-        if (m_event) { CloseHandle(m_event); m_event = nullptr; }
-        if (m_ready) { CloseHandle(m_ready); m_ready = nullptr; }
+        pw_properties* p = frpw::StreamProps(m_nodeName.c_str(), "Audio", "Capture", m_rate);
+        pw_properties_set(p, PW_KEY_MEDIA_CLASS, "Audio/Sink");
+        pw_properties_set(p, PW_KEY_NODE_DESCRIPTION, m_description.c_str());
+        pw_properties_set(p, PW_KEY_MEDIA_NAME, m_description.c_str());
+        return p;
     }
 
-private:
-    void ThreadMain()
+    std::wstring FailText(const std::wstring& why) override
     {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
-        IAudioClient* client = nullptr;
-        IAudioCaptureClient* cap = nullptr;
-
-        AUDIOCLIENT_ACTIVATION_PARAMS params{};
-        params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
-        params.ProcessLoopbackParams.TargetProcessId = m_pid;
-        // INCLUDE_TARGET_PROCESS_TREE is the only mode that means "this
-        // application". EXCLUDE_TARGET_PROCESS_TREE is not "without its
-        // children" - it is the inverse capture, every process on the system
-        // *except* that tree, which for a router that is also rendering means
-        // capturing its own output straight back into the bus.
-        params.ProcessLoopbackParams.ProcessLoopbackMode =
-            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
-
-        PROPVARIANT pv{};
-        pv.vt = VT_BLOB;
-        pv.blob.cbSize = sizeof(params);
-        pv.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
-
-        ActivateHandler* handler = new ActivateHandler();
-        IActivateAudioInterfaceAsyncOperation* op = nullptr;
-
-        PFN_ActivateAudioInterfaceAsync activate = ActivateAsyncFn();
-        HRESULT hr = activate
-            ? activate(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-                       __uuidof(IAudioClient), &pv, handler, &op)
-            : E_NOTIMPL;
-        if (SUCCEEDED(hr)) hr = handler->Wait(5000, &client);
-        if (op) op->Release();
-        handler->Release();
-
-        if (SUCCEEDED(hr))
-        {
-            WAVEFORMATEX wfx{};
-            FillMixFormat(wfx, m_rate);
-            // Process loopback requires shared mode plus the loopback and event
-            // flags; the requested format is honoured by the API directly.
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                    AUDCLNT_STREAMFLAGS_LOOPBACK |
-                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    1000000, 0, &wfx, nullptr);
-        }
-        if (SUCCEEDED(hr)) hr = client->SetEventHandle(m_event);
-        if (SUCCEEDED(hr)) hr = client->GetService(IID_PPV_ARGS(&cap));
-        if (SUCCEEDED(hr)) hr = client->Start();
-
-        m_initOk = SUCCEEDED(hr);
-        if (!m_initOk)
-            m_initErr = FormatW(L"Could not capture audio from process %lu (%s).",
-                                m_pid, HrText(hr).c_str());
-        SetEvent(m_ready);
-
-        if (m_initOk)
-        {
-            m_ring.PrimeSilence(PrimeFramesFor(m_rate));
-            CaptureLoop(cap, client, m_event, m_ring, m_stop, this);
-        }
-
-        if (cap) cap->Release();
-        if (client) client->Release();
-        CoUninitialize();
+        return FormatW(L"The virtual speaker could not be created (%s).", why.c_str());
     }
 
-    unsigned long m_pid;
-    HANDLE m_ready = nullptr;
-    bool m_initOk = false;
-    std::wstring m_initErr;
+    // Nothing links to a sink until a program plays into it, so there is
+    // nothing worth waiting for beyond the node being made.
+    int WaitMs() const override { return 1000; }
+
+    std::string m_nodeName, m_description;
 };
+
+}   // namespace
 
 std::unique_ptr<CaptureSource> MakeDeviceCapture(const std::wstring& endpointId, int rate)
 {
     return std::unique_ptr<CaptureSource>(new DeviceCapture(endpointId, rate));
 }
 
-std::unique_ptr<CaptureSource> MakeProcessLoopback(unsigned long pid, int rate)
+std::unique_ptr<CaptureSource> MakeLoopbackCapture(const std::wstring& endpointId, int rate)
 {
-    return std::unique_ptr<CaptureSource>(new ProcessLoopback(pid, rate));
+    return std::unique_ptr<CaptureSource>(new LoopbackCapture(endpointId, rate));
 }
 
-// ---------------------------------------------------------------------------
-// Endpoint loopback: everything playing on a render device
-//
-// The oldest and simplest way to capture system audio, and the only one that
-// works below Windows 10 2004. It takes the endpoint's whole mix, which means
-// it cannot leave an application out - and it takes FastRoute's own output
-// too, so a session must not render to the endpoint it is capturing.
-// ---------------------------------------------------------------------------
-class LoopbackCapture : public CaptureSource
+std::unique_ptr<CaptureSource> MakeNodeCapture(uint64_t serial, int rate)
 {
-public:
-    LoopbackCapture(std::wstring id, int rate)
-        : CaptureSource(rate), m_id(std::move(id)) {}
-    ~LoopbackCapture() override { Stop(); }
+    return std::unique_ptr<CaptureSource>(new NodeCapture(serial, rate));
+}
 
-    bool Start(std::wstring* err) override
-    {
-        m_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        m_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        m_stop = false;
-        m_thread = std::thread([this] { ThreadMain(); });
-        WaitForSingleObject(m_ready, 5000);
-        if (!m_initOk)
-        {
-            if (err) *err = m_initErr.empty() ? L"Could not capture the output device."
-                                              : m_initErr;
-            Stop();
-            return false;
-        }
-        return true;
-    }
-
-    void Stop() override
-    {
-        m_stop = true;
-        if (m_event) SetEvent(m_event);
-        if (m_thread.joinable()) m_thread.join();
-        if (m_event) { CloseHandle(m_event); m_event = nullptr; }
-        if (m_ready) { CloseHandle(m_ready); m_ready = nullptr; }
-    }
-
-private:
-    void ThreadMain()
-    {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
-        IMMDevice* dev = nullptr;
-        IAudioClient* client = nullptr;
-        IAudioCaptureClient* cap = nullptr;
-
-        HRESULT hr = OpenEndpoint(m_id, true, &dev);
-        if (SUCCEEDED(hr))
-            hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client);
-
-        if (SUCCEEDED(hr))
-        {
-            WAVEFORMATEX wfx{};
-            FillMixFormat(wfx, m_rate);
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                    AUDCLNT_STREAMFLAGS_LOOPBACK |
-                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
-                                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                                    1000000, 0, &wfx, nullptr);
-            if (hr == AUDCLNT_E_UNSUPPORTED_FORMAT)
-                m_initErr = FormatW(
-                    L"This output device will not hand back its audio at %d Hz "
-                    L"stereo. Set it to that rate in Windows sound settings, or "
-                    L"make it this session's first output block so the session "
-                    L"runs at its rate.", m_rate);
-        }
-
-        if (SUCCEEDED(hr)) hr = client->SetEventHandle(m_event);
-        if (SUCCEEDED(hr)) hr = client->GetService(IID_PPV_ARGS(&cap));
-        if (SUCCEEDED(hr)) hr = client->Start();
-
-        m_initOk = SUCCEEDED(hr);
-        if (!m_initOk && m_initErr.empty())
-            m_initErr = L"The output device could not be captured (" + HrText(hr) + L").";
-        SetEvent(m_ready);
-
-        if (m_initOk)
-        {
-            m_ring.PrimeSilence(PrimeFramesFor(m_rate));
-            // A loopback endpoint delivers nothing at all while the device is
-            // idle rather than delivering silence, which the ring's own idle
-            // handling already copes with.
-            CaptureLoop(cap, client, m_event, m_ring, m_stop, this);
-        }
-
-        if (cap) cap->Release();
-        if (client) client->Release();
-        if (dev) dev->Release();
-        CoUninitialize();
-    }
-
-    std::wstring m_id;
-    HANDLE m_ready = nullptr;
-    bool m_initOk = false;
-    std::wstring m_initErr;
-};
+std::unique_ptr<CaptureSource> MakeVirtualSpeaker(const std::wstring& nodeName,
+                                                  const std::wstring& description,
+                                                  int rate)
+{
+    return std::unique_ptr<CaptureSource>(
+        new VirtualSpeakerCapture(ToUtf8(nodeName), ToUtf8(description), rate));
+}
 
 // ---------------------------------------------------------------------------
 // Which trees a system audio block captures
@@ -767,7 +613,7 @@ std::vector<unsigned long> SelectSystemCaptureTargets(
         auto it = byPid.find(pid);
         if (it == byPid.end()) return false;
         for (const std::wstring& x : exclude)
-            if (IEquals(it->second->exeName, x)) return true;
+            if (ExeNameMatches(it->second->exeName, x)) return true;
         return false;
     };
 
@@ -814,8 +660,8 @@ std::vector<unsigned long> SelectSystemCaptureTargets(
         if (!dup) playing.push_back(a.pid);
     }
 
-    // Drop anything already inside another candidate's tree: a process
-    // loopback capture takes the whole tree, so keeping both counts it twice.
+    // Drop anything already inside another candidate's tree: a capture of a
+    // process takes its whole tree, so keeping both would count it twice.
     std::vector<unsigned long> out;
     for (unsigned long pid : playing)
     {
@@ -835,70 +681,64 @@ std::vector<unsigned long> SelectSystemCaptureTargets(
 }
 
 // ---------------------------------------------------------------------------
-// System audio
+// Several application streams, mixed
 //
-// With nothing excluded this is one endpoint loopback and nothing more. With
-// exclusions it has to be built the other way up: Windows can capture one
-// application, or everything, or everything except one process tree - but not
-// everything except a list. So each application that is not excluded gets its
-// own capture and they are mixed, which also means FastRoute is never in the
-// mix and there is no feedback path at all.
+// Three blocks are this shape. An Application block captures one program -
+// every output stream belonging to its process or anything below it. An
+// Application block naming more than one program does that for each. And a
+// System Audio block with exclusions captures every application stream
+// playing to its device except the ones it was told to leave out: PipeWire
+// can capture a device's whole mix or one stream, but not a mix minus some
+// of it, so it is built the other way up, one capture per stream, which also
+// means FastRoute is never in the mix and there is no feedback path at all.
 //
-// The cost is that an application is picked up when the scan next runs rather
-// than the instant it starts playing.
+// What differs between them is only which streams to want, which is Targets
+// below; opening them off the audio thread, summing them and dropping the
+// ones that have gone is the same job.
+//
+// The Windows build rescanned every half second. Here the set is worked out
+// again whenever the PipeWire graph changes, so a program that starts playing
+// joins the mix as soon as its stream exists.
 // ---------------------------------------------------------------------------
-static const int kScanIntervalMs = 500;
+namespace {
 
-// Several process loopbacks mixed into one capture, with the set of them
-// changing as processes start and stop.
-//
-// Two blocks are this shape. A System Audio block with exclusions is one
-// capture per application it is allowed to have, because Windows has no way to
-// ask an endpoint for everything except a given list. An Application block
-// naming more than one program is one capture per program, each taking that
-// program whole process tree and all. What differs between them is only which
-// processes to want, which is Targets below; opening them off the audio
-// thread, summing them and dropping the ones that have gone is the same job.
 class MixedCapture : public CaptureSource
 {
 public:
-    // A System Audio block: everything playing to one endpoint, less the
+    enum class Mode { Tree, Names, System };
+
+    // A System Audio block: everything playing to one device, less the
     // applications named.
     MixedCapture(std::wstring endpointId, std::vector<std::wstring> exclude, int rate)
-        : CaptureSource(rate), m_endpointId(std::move(endpointId)),
+        : CaptureSource(rate), m_mode(Mode::System), m_endpointId(std::move(endpointId)),
           m_exclude(std::move(exclude)) {}
 
     // An Application block naming several programs.
     MixedCapture(std::vector<std::wstring> include, int rate)
-        : CaptureSource(rate), m_include(std::move(include)), m_byName(true) {}
+        : CaptureSource(rate), m_mode(Mode::Names), m_include(std::move(include)) {}
+
+    // One process and its children.
+    MixedCapture(unsigned long pid, int rate)
+        : CaptureSource(rate), m_mode(Mode::Tree), m_pid(pid) {}
 
     ~MixedCapture() override { Stop(); }
 
     bool Start(std::wstring* err) override
     {
-        if (!m_byName && m_exclude.empty())
+        if (m_mode == Mode::System && m_exclude.empty())
         {
             m_single = MakeLoopbackCapture(m_endpointId, m_rate);
             return m_single->Start(err);
         }
-
-        if (!ProcessLoopbackAvailable())
-        {
-            if (err) *err = m_byName
-                ? FormatW(
-                    L"Capturing an application needs Windows 10 version 2004 "
-                    L"(build 19041) or later, and this is %s.",
-                    WindowsVersionText().c_str())
-                : FormatW(
-                    L"Leaving applications out of the system audio needs Windows 10 "
-                    L"version 2004 (build 19041) or later, and this is %s. Remove the "
-                    L"exclusions to capture the output device as a whole.",
-                    WindowsVersionText().c_str());
-            return false;
-        }
+        if (!frpw::Ensure(err)) return false;
 
         m_stop = false;
-        m_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        m_dirty = false;
+        m_sub = frpw::Subscribe([this] {
+            std::lock_guard<std::mutex> g(m_wakeLock);
+            m_dirty = true;
+            m_wake.notify_one();
+        });
         Rescan();                       // so the first pull already has audio
         m_thread = std::thread([this] { ScanLoop(); });
         return true;
@@ -906,10 +746,13 @@ public:
 
     void Stop() override
     {
-        m_stop = true;
-        if (m_wake) SetEvent(m_wake);
+        if (m_sub) { frpw::Unsubscribe(m_sub); m_sub = 0; }
+        {
+            std::lock_guard<std::mutex> g(m_wakeLock);
+            m_stop = true;
+            m_wake.notify_one();
+        }
         if (m_thread.joinable()) m_thread.join();
-        if (m_wake) { CloseHandle(m_wake); m_wake = nullptr; }
 
         std::vector<Child> dying;
         {
@@ -1004,48 +847,63 @@ public:
 private:
     struct Child
     {
-        unsigned long pid = 0;
+        uint32_t nodeId = 0;
+        uint64_t serial = 0;
         std::unique_ptr<CaptureSource> cap;
     };
 
     void ScanLoop()
     {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        while (!m_stop.load())
+        std::unique_lock<std::mutex> lk(m_wakeLock);
+        while (!m_stop)
         {
-            if (WaitForSingleObject(m_wake, kScanIntervalMs) == WAIT_OBJECT_0) break;
-            if (m_stop.load()) break;
+            // A change in the graph is what wakes it. The timeout is for the
+            // one thing PipeWire does not announce: a process being started
+            // below one already captured, whose stream was already there.
+            m_wake.wait_for(lk, std::chrono::milliseconds(kSafetyRescanMs),
+                            [this] { return m_stop || m_dirty; });
+            if (m_stop) break;
+            // A new stream arrives as a burst of events - node, ports,
+            // links, client - and is only worth looking at once it is all
+            // there.
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(kSettleMs));
+            lk.lock();
+            if (m_stop) break;
+            m_dirty = false;
+            lk.unlock();
             Rescan();
+            lk.lock();
         }
-        CoUninitialize();
     }
 
     void Rescan()
     {
-        std::vector<unsigned long> want = Targets();
+        const std::vector<frpw::Node> want = Targets();
 
-        std::vector<unsigned long> have;
+        std::vector<std::pair<uint32_t, uint64_t>> have;
         {
             std::lock_guard<std::mutex> g(m_childLock);
-            for (const Child& c : m_children) have.push_back(c.pid);
+            for (const Child& c : m_children) have.push_back({ c.nodeId, c.serial });
         }
 
-        // Opening a capture client takes milliseconds, so it happens with no
-        // lock held: Read() runs on the audio clock and must not wait for it.
+        // Opening a stream takes the PipeWire lock, so it happens with no lock
+        // of ours held: Read() runs on the audio clock and must not wait for it.
         std::vector<Child> added;
-        for (unsigned long pid : want)
+        for (const frpw::Node& n : want)
         {
             bool known = false;
-            for (unsigned long h : have) if (h == pid) known = true;
+            for (const auto& h : have) if (h.first == n.id && h.second == n.serial) known = true;
             if (known) continue;
 
             Child c;
-            c.pid = pid;
-            c.cap = MakeProcessLoopback(pid, m_rate);
+            c.nodeId = n.id;
+            c.serial = n.serial;
+            c.cap = MakeNodeCapture(n.serial, m_rate);
             std::wstring err;
             if (c.cap && c.cap->Start(&err)) added.push_back(std::move(c));
-            // A process that refuses to be captured is not worth a message on
-            // every scan; it simply is not in the mix.
+            // A stream that refuses to be captured is not worth a message on
+            // every change; it simply is not in the mix.
         }
 
         std::vector<Child> dying;
@@ -1054,59 +912,147 @@ private:
             for (size_t i = m_children.size(); i-- > 0; )
             {
                 bool keep = false;
-                for (unsigned long w : want) if (w == m_children[i].pid) keep = true;
+                for (const frpw::Node& w : want)
+                    if (w.id == m_children[i].nodeId && w.serial == m_children[i].serial)
+                        keep = true;
                 if (keep) continue;
                 dying.push_back(std::move(m_children[i]));
                 m_children.erase(m_children.begin() + (ptrdiff_t)i);
             }
-            for (Child& c : added) m_children.push_back(std::move(c));
+            for (Child& c : added)
+            {
+                // A late arrival starts at the cushion like everything else.
+                c.cap->Resync();
+                m_children.push_back(std::move(c));
+            }
         }
-        dying.clear();   // joins their threads, outside the lock
+        dying.clear();   // closes their streams, outside the lock
     }
 
-    // Which processes to be capturing right now. Runs on the scan thread with
-    // no lock held, because working it out means enumerating.
-    std::vector<unsigned long> Targets()
+    // Which application streams to be capturing right now. Runs with no lock
+    // held, because working it out means reading the process table.
+    std::vector<frpw::Node> Targets()
     {
-        if (!m_byName)
-            // Only what is playing to this block own endpoint. Taking every
-            // audio process on the machine would pull in applications on other
-            // output devices, which were never part of this device mix.
-            return SelectSystemCaptureTargets(
-                EnumAudioProcessesOn(m_endpointId), EnumProcessTree(), m_exclude,
-                GetCurrentProcessId());
+        std::vector<frpw::Node> out;
+        const std::vector<frpw::Node> nodes = frpw::Nodes();
+        const std::vector<ProcessEntry> tree = EnumProcessTree();
+        const std::vector<unsigned long> ours = SelfAndAbove(tree);
+        auto isOurs = [&](unsigned long pid) {
+            for (unsigned long p : ours) if (p == pid) return true;
+            return false;
+        };
 
-        // One per named program, and each capture takes that program whole
-        // process tree, so a program whose audio comes out of a helper of its
-        // own is covered by naming the program.
-        std::vector<unsigned long> want;
-        for (const std::wstring& name : m_include)
+        if (m_mode == Mode::Tree)
         {
-            const unsigned long pid = FindProcessIdByName(name);
-            if (!pid) continue;                      // not running; maybe later
-            if (pid == GetCurrentProcessId()) continue;
-            bool dup = false;
-            for (unsigned long w : want) if (w == pid) dup = true;
-            if (!dup) want.push_back(pid);
+            for (const frpw::Node& n : nodes)
+                if (IsAppOutputStream(n) && n.pid && !isOurs(n.pid) &&
+                    PidInTree(tree, m_pid, n.pid))
+                    out.push_back(n);
+            return out;
         }
-        return want;
+
+        if (m_mode == Mode::Names)
+        {
+            // Each named program's whole process tree, found the way a single
+            // application block finds it; and any stream that answers to the
+            // name itself, which is how a program under Wine or in a sandbox
+            // is found when its process does not go by that name.
+            std::vector<AudioProcess> audio;
+            for (const frpw::Node& n : nodes)
+                if (IsAppOutputStream(n) && n.pid)
+                {
+                    AudioProcess ap;
+                    ap.pid = n.pid;
+                    audio.push_back(ap);
+                }
+            std::vector<unsigned long> roots;
+            for (const std::wstring& name : m_include)
+            {
+                const unsigned long root = SelectAppCaptureTarget(tree, audio, name);
+                if (root && !isOurs(root)) roots.push_back(root);
+            }
+            for (const frpw::Node& n : nodes)
+            {
+                if (!IsAppOutputStream(n) || (n.pid && isOurs(n.pid))) continue;
+                bool want = false;
+                for (unsigned long r : roots)
+                    if (n.pid && PidInTree(tree, r, n.pid)) { want = true; break; }
+                for (size_t i = 0; !want && i < m_include.size(); ++i)
+                    if (NodeMatchesName(n, m_include[i])) want = true;
+                if (want) out.push_back(n);
+            }
+            return out;
+        }
+
+        // A System Audio block: only what is playing to this block's own
+        // device. Taking every application on the machine would pull in the
+        // ones on other devices, which were never part of this device's mix.
+        const std::string sinkName = ResolveEndpoint(m_endpointId, true);
+        frpw::Node sink;
+        if (sinkName.empty() || !frpw::FindNodeByName(sinkName, &sink)) return out;
+        const std::vector<frpw::Link> links = frpw::Links();
+
+        std::vector<frpw::Node> playing;
+        std::vector<AudioProcess> audio;
+        for (const frpw::Node& n : nodes)
+        {
+            if (!IsAppOutputStream(n)) continue;
+            bool on = false;
+            for (const frpw::Link& l : links)
+                if (l.outNode == n.id && l.inNode == sink.id) { on = true; break; }
+            if (!on) continue;
+            playing.push_back(n);
+            if (n.pid)
+            {
+                AudioProcess ap;
+                ap.pid = n.pid;
+                ap.exeName = StreamExeName(n);
+                audio.push_back(ap);
+            }
+        }
+
+        // The process trees that may be captured, decided the way the Windows
+        // build decided them; a stream is wanted when its process is in one.
+        const std::vector<unsigned long> roots =
+            SelectSystemCaptureTargets(audio, tree, m_exclude, (unsigned long)getpid());
+        for (const frpw::Node& n : playing)
+        {
+            bool excluded = false;
+            for (const std::wstring& x : m_exclude)
+                if (NodeMatchesName(n, x)) { excluded = true; break; }
+            if (excluded) continue;
+            if (!n.pid) { out.push_back(n); continue; }
+            for (unsigned long r : roots)
+                if (PidInTree(tree, r, n.pid)) { out.push_back(n); break; }
+        }
+        return out;
     }
 
+    static const int kSafetyRescanMs = 2000;
+    static const int kSettleMs = 30;
+
+    const Mode m_mode;
     std::wstring m_endpointId;
     std::vector<std::wstring> m_exclude;
     std::vector<std::wstring> m_include;
-    bool m_byName = false;
+    unsigned long m_pid = 0;
     std::unique_ptr<CaptureSource> m_single;   // the no-exclusions path
 
     std::vector<Child> m_children;
     mutable std::mutex m_childLock;
     std::vector<float> m_mix;
-    HANDLE m_wake = nullptr;
+
+    int m_sub = 0;
+    std::mutex m_wakeLock;
+    std::condition_variable m_wake;
+    bool m_dirty = false;
 };
 
-std::unique_ptr<CaptureSource> MakeLoopbackCapture(const std::wstring& endpointId, int rate)
+}   // namespace
+
+std::unique_ptr<CaptureSource> MakeProcessLoopback(unsigned long pid, int rate)
 {
-    return std::unique_ptr<CaptureSource>(new LoopbackCapture(endpointId, rate));
+    return std::unique_ptr<CaptureSource>(new MixedCapture(pid, rate));
 }
 
 std::unique_ptr<CaptureSource> MakeSystemCapture(const std::wstring& endpointId,
@@ -1120,187 +1066,4 @@ std::unique_ptr<CaptureSource> MakeMultiAppCapture(const std::vector<std::wstrin
                                                    int rate)
 {
     return std::unique_ptr<CaptureSource>(new MixedCapture(names, rate));
-}
-
-// ---------------------------------------------------------------------------
-// Renderer
-// ---------------------------------------------------------------------------
-
-
-bool DeviceRenderer::Start(const std::wstring& endpointId, int rate, SourceFn source,
-                           std::wstring* err)
-{
-    // A renderer that is already running is being restarted, not started. That
-    // happens when a secondary output is promoted to master - reordering the
-    // blocks is enough to do it - and it has to be stopped first: assigning to
-    // a joinable std::thread is std::terminate(), which takes the process out
-    // on the spot with nothing logged and no dialog. Stop() is idempotent, so
-    // this costs a bool test on the ordinary path.
-    if (m_thread.joinable()) Stop();
-
-    m_endpointId = endpointId;
-    m_rate = rate;
-    m_source = std::move(source);
-    m_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    m_stop = false;
-    m_thread = std::thread([this] { ThreadMain(); });
-    WaitForSingleObject(m_ready, 5000);
-    if (!m_initOk)
-    {
-        if (err) *err = m_initErr.empty() ? L"Could not open the output device." : m_initErr;
-        Stop();
-        return false;
-    }
-    return true;
-}
-
-void DeviceRenderer::Stop()
-{
-    m_stop = true;
-    if (m_thread.joinable()) m_thread.join();
-    if (m_ready) { CloseHandle(m_ready); m_ready = nullptr; }
-    m_source = nullptr;
-}
-
-void DeviceRenderer::ThreadMain()
-{
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
-    IMMDevice* dev = nullptr;
-    IAudioClient* client = nullptr;
-    IAudioRenderClient* render = nullptr;
-    HANDLE evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    UINT32 bufferFrames = 0;
-
-    HRESULT hr = OpenEndpoint(m_endpointId, true, &dev);
-    if (SUCCEEDED(hr))
-        hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client);
-
-    // Deliberately the plain shared-mode path, not IAudioClient3's minimum
-    // engine period. Asking for the minimum gains nothing on real hardware -
-    // the engine periodicity is already held at the default by whatever else
-    // is playing, so the minimum comes back as the default anyway - but on a
-    // virtual endpoint with no other users it is granted literally: a 1 ms
-    // period behind a 2.2 ms buffer. That runs the whole graph, resamplers and
-    // effects included, every millisecond with no headroom, and it underruns
-    // constantly. The plain path returns the same 22 ms buffer on every
-    // endpoint on this machine, virtual or not.
-    if (SUCCEEDED(hr))
-    {
-        WAVEFORMATEX wfx{};
-        FillMixFormat(wfx, m_rate);
-        // Buffer duration 0 asks for the engine's own default sizing.
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
-                                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                                0, 0, &wfx, nullptr);
-    }
-
-    if (SUCCEEDED(hr)) hr = client->SetEventHandle(evt);
-    if (SUCCEEDED(hr)) hr = client->GetBufferSize(&bufferFrames);
-    if (SUCCEEDED(hr)) m_bufferFrames.store(bufferFrames);
-    if (SUCCEEDED(hr))
-    {
-        REFERENCE_TIME defPeriod = 0, minPeriod = 0;
-        if (SUCCEEDED(client->GetDevicePeriod(&defPeriod, &minPeriod)))
-            m_periodFrames.store((unsigned)(defPeriod * m_rate / 10000000));
-    }
-    if (SUCCEEDED(hr)) hr = client->GetService(IID_PPV_ARGS(&render));
-
-    // WASAPI hands out a buffer noticeably larger than one engine period
-    // (1056 frames against a 480 frame period is typical). Keeping it brimming
-    // would make every one of those frames latency, so FillPolicy holds only
-    // as much of it as this graph has actually been measured to need, starting
-    // at the period and a half that used to be the fixed figure.
-    const UINT32 period = m_periodFrames.load();
-    FillPolicy fill;
-    fill.Begin(period, bufferFrames);
-    const UINT32 target = fill.Target();
-    m_bufferFrames.store(target);
-
-    // Prime with exactly that much silence so the first event does not glitch.
-    if (SUCCEEDED(hr))
-    {
-        BYTE* data = nullptr;
-        if (SUCCEEDED(render->GetBuffer(target, &data)))
-            render->ReleaseBuffer(target, AUDCLNT_BUFFERFLAGS_SILENT);
-    }
-    if (SUCCEEDED(hr)) hr = client->Start();
-
-    m_initOk = SUCCEEDED(hr);
-    if (!m_initOk && m_initErr.empty())
-        m_initErr = L"Output device could not be opened (" + HrText(hr) + L").";
-    SetEvent(m_ready);
-
-    if (m_initOk)
-    {
-        DWORD taskIndex = 0;
-        HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
-        bool firstEvent = true;
-
-        // For costing the graph. A frequency of zero would mean no timer at
-        // all, in which case the policy simply never hears a cost and holds
-        // its floor, which is what this did before any of it was measured.
-        LARGE_INTEGER qpf{};
-        if (!QueryPerformanceFrequency(&qpf)) qpf.QuadPart = 0;
-
-        while (!m_stop.load())
-        {
-            if (WaitForSingleObject(evt, 200) != WAIT_OBJECT_0) continue;
-            if (m_stop.load()) break;
-
-            UINT32 padding = 0;
-            if (FAILED(client->GetCurrentPadding(&padding))) break;
-
-            // The endpoint ran dry before we got here: a dropout somebody
-            // heard. Told to the policy directly, because not every reason for
-            // one shows up as time spent producing - being late to the event
-            // at all does not - and because it is the only evidence that the
-            // measurement has missed something.
-            if (padding == 0 && !firstEvent) fill.NoteDry();
-            firstEvent = false;
-
-            fill.Tick();
-            const UINT32 want = fill.WriteNow(padding);
-            m_bufferFrames.store(fill.Target());
-            if (want == 0) continue;                  // already at the target
-
-            BYTE* data = nullptr;
-            if (FAILED(render->GetBuffer(want, &data))) break;
-
-            LARGE_INTEGER t0{}, t1{};
-            QueryPerformanceCounter(&t0);
-
-            float* dst = reinterpret_cast<float*>(data);
-            if (m_source) m_source(dst, want);           // master clock
-            else          m_ring.Read(dst, want);
-
-            QueryPerformanceCounter(&t1);
-            render->ReleaseBuffer(want, 0);
-
-            // What that cost, in frames at this rate, scaled to what a whole
-            // period would have cost. A write much smaller than a period is
-            // mostly fixed overhead and would scale up into nonsense, so it is
-            // left out rather than guessed at.
-            if (period && qpf.QuadPart && want >= period / 2)
-            {
-                const double secs = (double)(t1.QuadPart - t0.QuadPart) /
-                                    (double)qpf.QuadPart;
-                const double cost = secs * (double)m_rate *
-                                    (double)period / (double)want;
-                if (cost > 0.0)
-                    fill.NoteCost(cost < 1.0e9 ? (unsigned)cost : (unsigned)1.0e9);
-            }
-        }
-
-        client->Stop();
-        if (mm) AvRevertMmThreadCharacteristics(mm);
-    }
-
-    if (render) render->Release();
-    if (client) client->Release();
-    if (dev) dev->Release();
-    if (evt) CloseHandle(evt);
-    CoUninitialize();
 }

@@ -179,7 +179,7 @@ private:
 // scale rather than normalised.
 //
 // A session runs at its master output endpoint's rate, which is whatever
-// Windows has that device set to, and 44.1 kHz is ordinary. This used to
+// PipeWire has that device running at, and 44.1 kHz is ordinary. This used to
 // refuse to start there and tell you to go and change the device, which made
 // the block unusable on a lot of perfectly normal machines for a reason that
 // has nothing to do with what the block is for. So the bus is converted to
@@ -239,8 +239,8 @@ public:
             if (err) *err = FormatW(
                 L"RNNoise runs at 48000 Hz, this session is running at %d Hz, and "
                 L"the converter between the two could not be created. Use the "
-                L"Speex denoiser here, or set the output device to 48000 Hz in "
-                L"Windows sound settings.", rate);
+                L"Speex denoiser here, or run the output device at 48000 Hz "
+                L"(PipeWire's default.clock.rate).", rate);
             return false;
         }
 
