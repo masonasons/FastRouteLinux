@@ -37,3 +37,12 @@ which fetches wxWidgets and the codec libraries the first time. The program is
 
 GPL version 3, as the Windows build. See [LICENSE](LICENSE) and
 `docs/Third-party notices.txt`.
+
+## Installing
+
+    ./install.sh
+
+puts it in `~/.local/share/FastRoute`, adds `fastroute` and `frplay` to
+`~/.local/bin` and a menu entry under Sound & Video. Run it again after a
+rebuild to update; `./install.sh --uninstall` removes it and keeps your
+sessions.
