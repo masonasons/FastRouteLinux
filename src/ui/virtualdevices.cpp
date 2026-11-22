@@ -71,7 +71,7 @@ bool EditVirtualDevice(wxWindow* parent, VirtualDevice& d, bool adding)
     top->Add(channels, 0, wxLEFT | wxRIGHT, pad);
 
     auto* keep = new wxCheckBox(&dlg, wxID_ANY,
-                                "&Keep this device when FastRoute is not running");
+                                "Kee&p this device when FastRoute is not running");
     keep->SetValue(d.keep);
     top->Add(keep, 0, wxLEFT | wxRIGHT | wxTOP, pad);
     auto* enabled = new wxCheckBox(&dlg, wxID_ANY, "&Enabled");
