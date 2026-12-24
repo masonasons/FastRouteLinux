@@ -201,6 +201,8 @@ public:
         m_rate = rate;
         m_ring.reset(new Ring((size_t)RingFramesFor(rate), (size_t)MaxBacklogFor(rate),
                               (size_t)TargetBacklogFor(rate)));
+        // Fed by the master's clock and drained by whoever is recording.
+        m_ring->SetHoldDrift(true);
 
         pw_properties* p = frpw::StreamProps(m_nodeName.c_str(), "Audio", "Playback", rate);
         pw_properties_set(p, PW_KEY_MEDIA_CLASS, "Audio/Source");

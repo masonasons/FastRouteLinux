@@ -26,6 +26,24 @@ bool AnySessionRunning()
     return false;
 }
 
+// Remembers whether a session is running, in the document, for "Resume at
+// Startup". Saved at once rather than at exit, so that a crash or a power cut
+// leaves it saying what was running. Only somebody stopping a session clears
+// it: StopAllSessions, which is what exiting does, does not come here.
+static void NoteRunning(int sessionId, bool running)
+{
+    Session* s = g_store.ById(sessionId);
+    if (!s || s->wasRunning == running) return;
+    s->wasRunning = running;
+    // Only a session that resumes needs it on disk this moment; for the rest
+    // it rides along with the next save, and starting and stopping does not
+    // rewrite the document for nothing.
+    if (!s->resumeRunning) return;
+    std::wstring err;
+    if (!g_store.Save(&err))
+        LogError(err.empty() ? L"The settings could not be saved." : err);
+}
+
 static bool StartSessionInto(int sessionId, std::wstring* err)
 {
     Session* s = g_store.ById(sessionId);
@@ -41,6 +59,7 @@ static bool StartSessionInto(int sessionId, std::wstring* err)
     if (!e->Start(*s, err)) return false;
 
     g_engines[sessionId] = std::move(e);
+    NoteRunning(sessionId, true);
     NotifySessionStateChanged(sessionId);
     return true;
 }
@@ -64,6 +83,7 @@ void StopSession(int sessionId)
     if (it == g_engines.end()) return;
     it->second->Stop();
     g_engines.erase(it);
+    NoteRunning(sessionId, false);
     NotifySessionStateChanged(sessionId);
 }
 
@@ -124,7 +144,8 @@ void RunStartupSessions()
 {
     for (const Session& s : g_store.sessions)
     {
-        if (!s.autoRun) continue;
+        // Always, or only because it was running when FastRoute last exited.
+        if (!StartsAtLaunch(s)) continue;
 
         std::unique_ptr<Engine> e(new Engine());
         std::wstring err;
@@ -132,8 +153,12 @@ void RunStartupSessions()
         {
             // No box: FastRoute can easily come up before the application a
             // session captures, and a dialog to dismiss at every login is the
-            // wrong way to say so. It goes to the log, under Help.
-            LogError(FormatW(L"%s is set to run at startup but did not: %s",
+            // wrong way to say so. It goes to the log, under Help. A session
+            // resuming keeps its mark, so it is tried again next time rather
+            // than forgotten because the first try came too early.
+            LogError(FormatW(s.autoRun ? L"%s is set to run at startup but did not: %s"
+                                       : L"%s was running when FastRoute exited, but "
+                                         L"did not start again: %s",
                              s.name.c_str(),
                              err.empty() ? L"it could not be started." : err.c_str()));
             continue;
@@ -359,6 +384,7 @@ private:
     void CmdPasteBlock(bool above);
     void CmdRun();
     void CmdAutoRun();
+    void CmdResume();
     void CmdToggle();
 
     bool PassClipboardKey(int which);
@@ -369,7 +395,7 @@ private:
     void OnTreeKey(wxKeyEvent& e);
     void ShowBlockMenu(bool fromKeyboard);
     void ShowLibraryMenu(bool fromKeyboard);
-    void AddSessionItems(wxMenu& m, bool running, bool autoRun);
+    void AddSessionItems(wxMenu& m, bool running, const Session& s);
     void OnTimer(wxTimerEvent&);
 
     int m_id;
@@ -548,6 +574,7 @@ void SessionFrame::BuildMenus()
     sess->Append(IDM_SESS_RUN, "&Run\tCtrl+R");
     sess->Append(IDM_SESS_STOP, "S&top\tCtrl+R");
     sess->AppendCheckItem(IDM_SESSION_AUTORUN, "Run at &Startup");
+    sess->AppendCheckItem(IDM_SESSION_RESUME, "Resume at Startup If It &Was Running");
     sess->Append(IDM_SESSION_HOTKEY, "Hot&key...");
     sess->AppendSeparator();
     sess->Append(IDM_SESSION_OPENDIR, "Open &Recording Folder\tCtrl+Shift+O");
@@ -674,6 +701,7 @@ std::wstring SessionFrame::StateLine() const
 
     if (off) line += FormatW(L"  %zu of %zu blocks disabled.", off, s->blocks.size());
     if (s->autoRun) line += L"  Runs at startup.";
+    else if (s->resumeRunning) line += L"  Resumes at startup if it was running.";
     return line;
 }
 
@@ -783,14 +811,24 @@ void SessionFrame::CmdRenameBlock()
 
     int i = SelectedBlock();
     if (i < 0 || (size_t)i >= s->blocks.size()) return;
-    Block& b = s->blocks[(size_t)i];
 
     // Starts from whatever it is called now, so renaming a block that has
-    // never been named begins from its type rather than from nothing.
-    std::wstring name = b.label.empty() ? b.TypeName() : b.label;
+    // never been named begins from its type rather than from nothing. The
+    // prompt takes an empty name, which is how a name is cleared.
+    std::wstring name = s->blocks[(size_t)i].label.empty()
+                            ? s->blocks[(size_t)i].TypeName()
+                            : s->blocks[(size_t)i].label;
+    const std::wstring wasType = s->blocks[(size_t)i].typeId;
     if (!PromptForName(this, L"Rename Block",
-                       L"Block &name (leave empty for the block type):", name))
+                       L"Block &name (leave empty for the block type):", name, true))
         return;
+
+    // Found again: the prompt is modal, but a global hotkey still runs under
+    // it, and can have changed the document while the name was being typed.
+    s = g_store.ById(m_id);
+    if (!s || (size_t)i >= s->blocks.size() || s->blocks[(size_t)i].typeId != wasType)
+        return;
+    Block& b = s->blocks[(size_t)i];
 
     name = Trim(name);
     const BlockType* t = FindBlockType(b.typeId);
@@ -1238,6 +1276,22 @@ void SessionFrame::CmdAutoRun()
     Session* s = g_store.ById(m_id);
     if (!s) return;
     s->autoRun = !s->autoRun;
+    if (s->autoRun) s->resumeRunning = false;    // "always" says it all
+    std::wstring err;
+    if (!g_store.Save(&err)) ErrorBox(this, err);
+    RefreshSessionWindow(m_id);
+    RefreshMainList();
+}
+
+// Started at launch only if it was running when FastRoute last exited.
+void SessionFrame::CmdResume()
+{
+    Session* s = g_store.ById(m_id);
+    if (!s) return;
+    s->resumeRunning = !s->resumeRunning;
+    if (s->resumeRunning) s->autoRun = false;
+    // One that Run at Startup started has not been noted as running.
+    s->wasRunning = SessionRunning(m_id);
     std::wstring err;
     if (!g_store.Save(&err)) ErrorBox(this, err);
     RefreshSessionWindow(m_id);
@@ -1297,6 +1351,7 @@ void SessionFrame::RunCommand(int id)
     case IDM_SESS_STOP:    StopSession(m_id); break;
     case IDM_SESS_TOGGLE:  CmdToggle();       break;
     case IDM_SESSION_AUTORUN: CmdAutoRun();   break;
+    case IDM_SESSION_RESUME:  CmdResume();    break;
     case IDM_SESSION_HOTKEY:  CmdSessionHotkey(); break;
     case IDM_SESSION_EXPORT:
     {
@@ -1330,6 +1385,7 @@ void SessionFrame::OnMenuOpen(wxMenuEvent& e)
     const bool running = SessionRunning(m_id);
 
     bar->Check(IDM_SESSION_AUTORUN, s->autoRun);
+    bar->Check(IDM_SESSION_RESUME, s->resumeRunning);
     bar->Check(IDM_BLOCK_TOGGLE, has && s->blocks[(size_t)i].enabled);
     bar->Enable(IDM_SESS_RUN, !running);
     bar->Enable(IDM_SESS_STOP, running);
@@ -1356,11 +1412,12 @@ void SessionFrame::OnMenuOpen(wxMenuEvent& e)
     e.Skip();
 }
 
-void SessionFrame::AddSessionItems(wxMenu& m, bool running, bool autoRun)
+void SessionFrame::AddSessionItems(wxMenu& m, bool running, const Session& s)
 {
     m.Append(IDM_SESS_RUN, "R&un Session\tCtrl+R")->Enable(!running);
     m.Append(IDM_SESS_STOP, "S&top Session\tCtrl+R")->Enable(running);
-    m.AppendCheckItem(IDM_SESSION_AUTORUN, "Run at &Startup")->Check(autoRun);
+    m.AppendCheckItem(IDM_SESSION_AUTORUN, "Run at &Startup")->Check(s.autoRun);
+    m.AppendCheckItem(IDM_SESSION_RESUME, "Resume at Startup If It &Was Running")->Check(s.resumeRunning);
     m.Append(IDM_SESSION_HOTKEY, "Hot&key...");
     m.AppendSeparator();
     m.Append(IDM_SESSION_OPENDIR, "Open &Recording Folder\tCtrl+Shift+O");
@@ -1400,7 +1457,7 @@ void SessionFrame::ShowBlockMenu(bool fromKeyboard)
     m.Append(IDM_BLOCK_ACTIONS, "Action Hot&keys...")
         ->Enable(has && !BlockActionsFor(s->blocks[(size_t)i].typeId).empty());
     m.AppendSeparator();
-    AddSessionItems(m, SessionRunning(m_id), s->autoRun);
+    AddSessionItems(m, SessionRunning(m_id), *s);
     PopupAt(m_list, m, fromKeyboard);
 }
 
@@ -1411,7 +1468,7 @@ void SessionFrame::ShowLibraryMenu(bool fromKeyboard)
     wxMenu m;
     m.Append(IDM_BLOCK_ADD, "&Add to Session (Enter)");
     m.AppendSeparator();
-    AddSessionItems(m, SessionRunning(m_id), s->autoRun);
+    AddSessionItems(m, SessionRunning(m_id), *s);
     PopupAt(m_tree, m, fromKeyboard);
 }
 

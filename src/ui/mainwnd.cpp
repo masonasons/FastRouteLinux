@@ -55,6 +55,7 @@ private:
     void CmdStop();
     void CmdToggle();
     void CmdAutoRun();
+    void CmdResume();
     void CmdSessionHotkey();
     void CmdSchedNew();
     void CmdSchedEdit();
@@ -229,6 +230,7 @@ void MainFrame::BuildMenus()
     sess->Append(IDM_SESSION_RUN, "&Run\tCtrl+R");
     sess->Append(IDM_SESSION_STOP, "S&top\tCtrl+R");
     sess->AppendCheckItem(IDM_SESSION_AUTORUN, "Run at &Startup");
+    sess->AppendCheckItem(IDM_SESSION_RESUME, "Resume at Startup If It &Was Running");
     sess->Append(IDM_SESSION_HOTKEY, "Hot&key...");
     sess->AppendSeparator();
     sess->Append(IDM_SESSION_OPENDIR, "Open &Recording Folder\tCtrl+Shift+O");
@@ -340,6 +342,7 @@ void MainFrame::RefreshSessions()
         row += FormatW(L", %zu block%s", s.blocks.size(), s.blocks.size() == 1 ? L"" : L"s");
         row += SessionRunning(s.id) ? L", running" : L", stopped";
         if (s.autoRun) row += L", at startup";
+        else if (s.resumeRunning) row += L", at startup if it was running";
         if (s.hotkey.Set()) row += L", " + HotkeyScopeText(s.hotkey);
         rows.push_back(W(row));
     }
@@ -480,6 +483,10 @@ void MainFrame::CmdUndoSession()
     // sessions sharing one would be two sessions nothing could tell apart.
     // Written back into the record, so a redo can still find it.
     if (g_store.ById(r.session.id)) r.session.id = g_store.NewId();
+    // Whether it was running does not come back, and that includes the mark
+    // Resume at Startup goes by: a restored session must not start itself at
+    // the next launch because of a run it had before it was deleted.
+    r.session.wasRunning = false;
 
     // No position is recorded for a session, unlike a block: the list is kept
     // in name order, so where it lands is decided by what it is called.
@@ -554,6 +561,24 @@ void MainFrame::CmdAutoRun()
     Session* s = SelectedSession();
     if (!s) return;
     s->autoRun = !s->autoRun;
+    if (s->autoRun) s->resumeRunning = false;    // "always" says it all
+    const int id = s->id;
+    SaveStore();
+    RefreshSessions();
+    RefreshSessionWindow(id);
+}
+
+// Marks the focused session to be started when FastRoute launches only if it
+// was running when FastRoute last exited. Exclusive with Run at Startup, the
+// one being "always" and this "only if".
+void MainFrame::CmdResume()
+{
+    Session* s = SelectedSession();
+    if (!s) return;
+    s->resumeRunning = !s->resumeRunning;
+    if (s->resumeRunning) s->autoRun = false;
+    // One that Run at Startup started has not been noted as running.
+    s->wasRunning = SessionRunning(s->id);
     const int id = s->id;
     SaveStore();
     RefreshSessions();
@@ -681,6 +706,7 @@ void MainFrame::RunCommand(int id)
     case IDM_SESSION_STOP:    CmdStop();   break;
     case IDM_SESSION_TOGGLE:  CmdToggle(); break;
     case IDM_SESSION_AUTORUN: CmdAutoRun(); break;
+    case IDM_SESSION_RESUME: CmdResume(); break;
     case IDM_SESSION_HOTKEY:  CmdSessionHotkey(); break;
     case IDM_SESSION_OPENDIR:
     {
@@ -736,6 +762,7 @@ void MainFrame::OnMenuOpen(wxMenuEvent& e)
     {
         Session* s = SelectedSession();
         bar->Check(IDM_SESSION_AUTORUN, s && s->autoRun);
+        bar->Check(IDM_SESSION_RESUME, s && s->resumeRunning);
         ScheduleEvent* ev = SelectedEvent();
         bar->Check(IDM_SCHED_TOGGLE, ev && ev->enabled);
         const int editIdx = bar->FindMenu("Edit");
@@ -759,6 +786,9 @@ void MainFrame::ShowSessionMenu(bool fromKeyboard)
     wxMenuItem* ar = m.AppendCheckItem(IDM_SESSION_AUTORUN, "Run at &Startup");
     ar->Enable(has);
     if (has) ar->Check(s->autoRun);
+    wxMenuItem* re = m.AppendCheckItem(IDM_SESSION_RESUME, "Resume at Startup If It &Was Running");
+    re->Enable(has);
+    if (has) re->Check(s->resumeRunning);
     m.Append(IDM_SESSION_HOTKEY, "Hot&key...")->Enable(has);
     m.AppendSeparator();
     m.Append(IDM_SESSION_OPENDIR, "Open &Recording Folder\tCtrl+Shift+O")->Enable(has);

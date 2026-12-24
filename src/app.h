@@ -47,7 +47,8 @@ void ApplyLiveEditQuiet(int sessionId);
 // Tell a block in a running session to do something. Nothing is saved.
 bool PerformBlockAction(int sessionId, int blockIndex, int action);
 bool StartSessionSilently(int sessionId, std::wstring* err);
-// Starts every session marked "Run at Startup". Failures go to the error log.
+// Starts every session marked "Run at Startup", and those marked "Resume at
+// Startup" that were running when FastRoute last exited. Failures go to the error log.
 void RunStartupSessions();
 // Whether any session is running at all. UI thread only.
 bool AnySessionRunning();
@@ -94,8 +95,10 @@ void RefreshSessionWindow(int sessionId);
 void ShowVirtualDevicesDialog(wxWindow* parent);
 
 // ---- property dialogs -----------------------------------------------------
+// `allowEmpty` is for a block's own name, where clearing it means "call it by
+// its type again"; everywhere else an empty name is refused.
 bool PromptForName(wxWindow* parent, const wchar_t* caption, const wchar_t* label,
-                   std::wstring& name);
+                   std::wstring& name, bool allowEmpty = false);
 // Edits `b` in place; true on OK. `parent` is the session window.
 bool EditBlockParams(wxWindow* parent, Block& b);
 

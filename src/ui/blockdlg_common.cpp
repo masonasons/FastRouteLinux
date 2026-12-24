@@ -145,7 +145,7 @@ void DevicePicker::Read(Block& b) const
 // ---------------------------------------------------------------------------
 
 bool PromptForName(wxWindow* parent, const wchar_t* caption, const wchar_t* label,
-                   std::wstring& name)
+                   std::wstring& name, bool allowEmpty)
 {
     wxDialog dlg(parent, wxID_ANY, WX(caption));
     auto* body = new wxBoxSizer(wxVERTICAL);
@@ -155,7 +155,7 @@ bool PromptForName(wxWindow* parent, const wchar_t* caption, const wchar_t* labe
     FinishLayout(&dlg, body);
 
     dlg.Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
-        if (Trim(WS(edit->GetValue())).empty())
+        if (!allowEmpty && Trim(WS(edit->GetValue())).empty())
         {
             ErrorBox(&dlg, L"Please type a name.");
             edit->SetFocus();
