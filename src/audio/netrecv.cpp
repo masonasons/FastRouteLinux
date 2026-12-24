@@ -33,6 +33,9 @@ namespace {
 
 const int kRecvTimeoutMs = 200;
 const int kFollowEveryMs = 1000;
+// How many late packets in a row, with nothing usable between them, it takes
+// to believe that the sender started again. See CheckStall.
+const int kLateRunMin = 10;
 
 class Receiver : public CaptureSource
 {
@@ -276,6 +279,32 @@ private:
         m_next = 0;
         m_expect = 0;
         m_highest = 0;
+        m_lateRun = 0;
+        m_lastPlayed = TickMs();
+    }
+
+    // Starts the stream again from whatever arrives next.
+    void Restart()
+    {
+        ResetFlow();
+        m_ring.Clear();
+        m_ring.PrimeSilence(m_prime);
+        std::lock_guard<std::mutex> g(m_lock);
+        ++m_resets;
+    }
+
+    void NotePlayed()
+    {
+        m_lateRun = 0;
+        m_lastPlayed = TickMs();
+    }
+
+    // Something arrived that is behind what has already been played.
+    void NoteLate()
+    {
+        ++m_lateRun;
+        std::lock_guard<std::mutex> g(m_lock);
+        ++m_late;
     }
 
     // A silence long enough to mean the sender stopped, rather than that the
@@ -284,6 +313,24 @@ private:
     void CheckStall(unsigned long long now)
     {
         if (!m_flowing || m_lastArrival == 0) return;
+
+        // A sender that was stopped and started again counts from zero, under
+        // the same stream id, since the id comes from its name. Everything it
+        // sends is then "older" than what was already played, and as it keeps
+        // arriving there is no silence for the check below to notice - so the
+        // block went quiet until the new count caught up with the old one,
+        // which for a sender that had been up for an hour was an hour. A late
+        // packet or two is the network; nothing but late ones for this long
+        // is a different count.
+        const unsigned long long restartMs =
+            (unsigned long long)(m_set.bufferMs * 2 > 250 ? m_set.bufferMs * 2 : 250);
+        if (m_lateRun >= kLateRunMin && now > m_lastPlayed &&
+            now - m_lastPlayed > restartMs)
+        {
+            Restart();
+            return;
+        }
+
         // Generous on purpose. A gap of a few hundred milliseconds is a
         // network hiccup, and is concealed; this is for a sender that has gone
         // away. It also has to tolerate a sender using Opus discontinuous
@@ -294,11 +341,7 @@ private:
             (unsigned long long)(m_set.bufferMs * 5 > 3000 ? m_set.bufferMs * 5 : 3000);
         if (now - m_lastArrival <= stallMs) return;
 
-        ResetFlow();
-        m_ring.Clear();
-        m_ring.PrimeSilence(m_prime);
-        std::lock_guard<std::mutex> g(m_lock);
-        ++m_resets;
+        Restart();
     }
 
     void Enqueue(uint32_t seq, const unsigned char* buf, int got,
@@ -319,8 +362,7 @@ private:
         // now would play it after audio that comes later.
         if (seq < m_next)
         {
-            std::lock_guard<std::mutex> g(m_lock);
-            ++m_late;
+            NoteLate();
             return;
         }
         for (const Held& h : m_held)
@@ -444,11 +486,7 @@ private:
             const unsigned long long sane = (unsigned long long)m_rate;   // one second
             if (gap > sane)
             {
-                ResetFlow();
-                m_ring.Clear();
-                m_ring.PrimeSilence(m_prime);
-                std::lock_guard<std::mutex> g(m_lock);
-                ++m_resets;
+                Restart();
                 return;
             }
             FillGap(gap, payload, h.payloadBytes, (int)h.frameCount);
@@ -456,13 +494,13 @@ private:
         else if (h.frames + h.frameCount <= m_expect)
         {
             // Entirely behind what has already been delivered.
-            std::lock_guard<std::mutex> g(m_lock);
-            ++m_late;
+            NoteLate();
             return;
         }
 
         if (!m_dec->Decode(payload, h.payloadBytes, h.frameCount, m_wire)) return;
         m_expect = h.frames + (unsigned long long)h.frameCount;
+        NotePlayed();
         {
             std::lock_guard<std::mutex> g(m_lock);
             m_totalFrames += h.frameCount;
@@ -528,11 +566,7 @@ private:
             const unsigned long long gap = missing * (unsigned long long)h.frames;
             if (gap > (unsigned long long)m_rate)
             {
-                ResetFlow();
-                m_ring.Clear();
-                m_ring.PrimeSilence(m_prime);
-                std::lock_guard<std::mutex> g(m_lock);
-                ++m_resets;
+                Restart();
                 return;
             }
             // Nothing to rebuild it from: VBAN is PCM, and a packet that did
@@ -547,6 +581,7 @@ private:
                               (int)h.frames, (int)h.channels, m_wire))
             return;
         m_expect = (unsigned long long)h.counter + 1;
+        NotePlayed();
         {
             std::lock_guard<std::mutex> g(m_lock);
             m_totalFrames += h.frames;
@@ -745,6 +780,8 @@ private:
     uint32_t m_highest = 0;              // the highest seen, for spotting reorder
     unsigned long long m_expect = 0;     // the sender's own count, where we are
     unsigned long long m_lastArrival = 0;
+    unsigned long long m_lastPlayed = 0; // when a packet was last in time to use
+    int m_lateRun = 0;                   // late ones since then
     int m_waitMs = 30;
 
     mutable std::mutex m_lock;
